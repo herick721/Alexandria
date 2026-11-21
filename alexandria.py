@@ -43,15 +43,22 @@ KIWIX_SERVE = ROOT / "bin" / "kiwix" / "kiwix-serve.exe"
 KIWIX_MANAGE = ROOT / "bin" / "kiwix" / "kiwix-manage.exe"
 KIWIX_LIB = ROOT / "dados" / "kiwix-library.xml"
 TESSDATA = ROOT / "bin" / "tessdata"
-MODELO = RECURSOS / "Qwen3.5-4B-Q4_K_M.gguf"
+# Escolhas do instalar.py (modelo, ZIM, GPU). Sem o arquivo, vale o padrão e o ZIM mais novo em recursos/.
+CONFIG = json.loads((ROOT / "dados" / "config.json").read_text(encoding="utf-8")) \
+    if (ROOT / "dados" / "config.json").exists() else {}
+MODELO = RECURSOS / CONFIG.get("modelo", "Qwen3.5-4B-Q4_K_M.gguf")
 MODELO_EMB = RECURSOS / "Qwen3-Embedding-0.6B-Q8_0.gguf"
-ZIM = RECURSOS / "pt.stackoverflow.com_mul_all_2026-10.zim"
+MODELO_RERANK = RECURSOS / "qwen3-reranker-0.6b-q8_0.gguf"
+ZIM =RECURSOS / CONFIG["zim"] if CONFIG.get("zim") else max(RECURSOS.glob("*.zim"), default=None)
+NGL = 99 if CONFIG.get("gpu", True) else 0  # camadas na GPU
 PORTA_LLM = 18080
 PORTA_KIWIX = 18081
 PORTA_EMB = 18082
+PORTA_RERANK = 18083
 URL_LLM = f"http://127.0.0.1:{PORTA_LLM}"
 URL_KIWIX = f"http://127.0.0.1:{PORTA_KIWIX}"
 URL_EMB = f"http://127.0.0.1:{PORTA_EMB}"
+URL_RERANK = f"http://127.0.0.1:{PORTA_RERANK}"
 
 TAM_TRECHO = 1000
 SOBRA_TRECHO = 150
@@ -62,6 +69,10 @@ LIMIAR_COS = 0.50
 LIMIAR_ZIM = 0.60  # no ZIM, perguntas de programação deram 0,73-0,78 e perguntas sem resposta até 0,55
 ZIM_ARTIGOS = 4
 ZIM_TRECHOS = 12
+RERANK_CANDIDATOS = 8  # o reranker leva ~0,4 s por trecho na RX 580
+LIMIAR_RERANK = 0.25  # as notas vêm quase sempre perto de 0 ou de 1
+REPETICOES = 6  # linhas iguais seguidas que contam como loop do modelo
+LIMITE = 4  # trechos enviados ao modelo: com o reranker, os 4 melhores bastam e o prompt fica menor
 INSTRUCAO_QUERY = "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
 NAO_ACHEI = "Não achei essa informação nos documentos indexados."
 CITACAO = r"\[\d+(?:, \d+)*\]"
@@ -85,6 +96,13 @@ Como escrever:
 - Escreva em português do Brasil, com frases naturais e bem construídas.
 - Comece respondendo a pergunta diretamente; depois explique o porquê e traga os detalhes e exemplos dos trechos. Use lista quando a pergunta pedir vários itens.
 - Fale do conteúdo e dos autores ("Maquiavel argumenta que..."), sem mencionar "os trechos" ou "o texto fornecido"."""
+
+# Repetido depois da pergunta: o modelo pequeno esquece a regra das citações quando os trechos são longos.
+LEMBRETE = ("Cite no fim de cada frase o trecho usado, como [T1]. "
+            "Se os trechos não trouxerem a resposta, escreva apenas NAO_ACHEI.")
+
+AVISOS_FIM = {"length": "(resposta cortada pelo limite de tokens)",
+              "loop": "(o modelo começou a repetir a mesma linha; a resposta foi interrompida)"}
 
 AJUDA = """[bold]Comandos[/]
   [cyan]pergunta[/]          responde com base nos PDFs e no ZIM, citando as fontes
@@ -190,16 +208,31 @@ def processo(cmd, porta, nome, url_pronto, timeout=300, reusar=True):
             proc.wait(timeout=30)
 
 
-def servidor_llm(ctx=8192, ngl=99, reusar=True):
+def exigir(*caminhos):
+    faltam = [str(c.relative_to(ROOT)) for c in caminhos if not c.exists()]
+    if faltam:
+        sys.exit(f"Não encontrei {', '.join(faltam)}. Rode: python instalar.py")
+
+
+def servidor_llm(ctx=8192, ngl=NGL, reusar=True):
+    exigir(LLAMA_SERVER, MODELO)
     cmd = [str(LLAMA_SERVER), "-m", str(MODELO), "--host", "127.0.0.1", "--port", str(PORTA_LLM),
            "-ngl", str(ngl), "-c", str(ctx), "--parallel", "1"]
     return processo(cmd, PORTA_LLM, "llama-server", f"{URL_LLM}/health", reusar=reusar)
 
 
 def servidor_emb():
+    exigir(LLAMA_SERVER, MODELO_EMB)
     cmd = [str(LLAMA_SERVER), "-m", str(MODELO_EMB), "--host", "127.0.0.1", "--port", str(PORTA_EMB),
-           "-ngl", "99", "--embedding", "-c", "8192", "-b", "2048", "-ub", "2048", "--parallel", "4"]
+           "-ngl", str(NGL), "--embedding", "-c", "8192", "-b", "2048", "-ub", "2048", "--parallel", "4"]
     return processo(cmd, PORTA_EMB, "llama-embedding", f"{URL_EMB}/health")
+
+
+def servidor_rerank():
+    exigir(LLAMA_SERVER, MODELO_RERANK)
+    cmd = [str(LLAMA_SERVER), "-m", str(MODELO_RERANK), "--host", "127.0.0.1", "--port", str(PORTA_RERANK),
+           "-ngl", str(NGL), "--reranking", "-c", "8192", "-b", "2048", "-ub", "2048", "--parallel", "4"]
+    return processo(cmd, PORTA_RERANK, "llama-rerank", f"{URL_RERANK}/health")
 
 
 def criar_biblioteca_kiwix():
@@ -212,6 +245,10 @@ def criar_biblioteca_kiwix():
 
 
 def servidor_kiwix():
+    """Sem ZIM instalado, o Alexandria funciona só com os PDFs."""
+    if ZIM is None:
+        return contextlib.nullcontext()
+    exigir(KIWIX_SERVE, KIWIX_MANAGE, ZIM)
     criar_biblioteca_kiwix()
     cmd = [str(KIWIX_SERVE), "--address", "127.0.0.1", "--port", str(PORTA_KIWIX), "--library", str(KIWIX_LIB)]
     return processo(cmd, PORTA_KIWIX, "kiwix-serve", f"{URL_KIWIX}/catalog/v2/entries", timeout=60)
@@ -222,6 +259,15 @@ def embeddings(textos):
     dados = sorted(r["data"], key=lambda d: d["index"])
     m = np.array([d["embedding"] for d in dados], dtype=np.float32)
     return m / np.linalg.norm(m, axis=1, keepdims=True)
+
+
+def reranquear(pergunta, textos):
+    """Nota de relevância de cada texto para a pergunta, dada pelo modelo de reranking (lê os dois juntos)."""
+    r = http_json(f"{URL_RERANK}/v1/rerank", {"query": pergunta, "documents": textos})
+    notas = [0.0] * len(textos)
+    for d in r["results"]:
+        notas[d["index"]] = d["relevance_score"]
+    return notas
 
 
 def classificar_pagina(texto):
@@ -260,6 +306,7 @@ def cmd_index(args):
     arquivos = sorted(PDFS.glob("*.pdf"))
     if not arquivos:
         sys.exit(f"Nenhum PDF em {PDFS}")
+    exigir(TESSDATA / "por.traineddata")
     pymupdf.TOOLS.mupdf_display_errors(False)
     DB.parent.mkdir(exist_ok=True)
     trechos = []
@@ -413,7 +460,7 @@ def ler_artigo(link):
 def buscar_zim(pergunta, q, limite):
     """Busca no kiwix, divide os melhores artigos em trechos e os ordena por similaridade com a pergunta."""
     termos = palavras_chave(pergunta)
-    artigos = buscar_kiwix(" ".join(termos), ZIM_ARTIGOS) if termos else []
+    artigos = buscar_kiwix(" ".join(termos), ZIM_ARTIGOS) if termos and ZIM else []
     candidatos = []
     for artigo in artigos:
         titulo, posts = ler_artigo(artigo["link"])
@@ -437,17 +484,23 @@ def buscar_zim(pergunta, q, limite):
 
 
 def recuperar(pergunta, limite):
-    """Trechos dos PDFs e do ZIM. Cada fonte só entra se tiver algo relevante; se as duas tiverem, dividem as vagas."""
+    """Trechos dos PDFs e do ZIM. Cada fonte só entra se tiver algo relevante (cosseno acima do limiar); os candidatos
+    das fontes que entraram passam pelo reranker, e só vão ao modelo os que ele aprovar (ou os de frase exata)."""
     q = embeddings([INSTRUCAO_QUERY + pergunta])[0]
-    pdf, cos_pdf = buscar_pdf(pergunta, q, limite)
-    zim, cos_zim = buscar_zim(pergunta, q, limite)
+    pdf, cos_pdf = buscar_pdf(pergunta, q, RERANK_CANDIDATOS)
+    zim, cos_zim = buscar_zim(pergunta, q, RERANK_CANDIDATOS)
     pdf_ok = cos_pdf >= LIMIAR_COS or any(t["exato"] for t in pdf)
     zim_ok = cos_zim >= LIMIAR_ZIM
     if pdf_ok and zim_ok:
-        n = (limite + 1) // 2
-        trechos = pdf[:n] + zim[:limite - n]
+        candidatos = pdf[:RERANK_CANDIDATOS // 2] + zim[:RERANK_CANDIDATOS // 2]
     else:
-        trechos = pdf if pdf_ok else zim if zim_ok else []
+        candidatos = pdf if pdf_ok else zim if zim_ok else []
+    trechos = []
+    if candidatos:
+        for c, nota in zip(candidatos, reranquear(pergunta, [c["texto"] for c in candidatos])):
+            c["nota"] = nota
+        candidatos.sort(key=lambda c: (c["exato"], c["nota"]), reverse=True)
+        trechos = [c for c in candidatos if c["exato"] or c["nota"] >= LIMIAR_RERANK][:limite]
     return {"trechos": trechos, "pdf": pdf, "zim": zim, "cos_pdf": cos_pdf, "cos_zim": cos_zim}
 
 
@@ -472,7 +525,7 @@ def montar_mensagens(pergunta, trechos):
     blocos = "\n\n".join(f'<trecho id="T{i}">\nFonte: {neutralizar(nome_fonte(t))}\n{neutralizar(t["texto"])}\n</trecho>'
                          for i, t in enumerate(trechos, 1))
     return [{"role": "system", "content": PROMPT_SISTEMA},
-            {"role": "user", "content": f"{blocos}\n\nPergunta: {neutralizar(pergunta)}"}]
+            {"role": "user", "content": f"{blocos}\n\nPergunta: {neutralizar(pergunta)}\n\n{LEMBRETE}"}]
 
 
 def fora_do_codigo(texto, trocar):
@@ -539,29 +592,50 @@ def interpretar(bruto, trechos):
     return texto, fontes, citadas, bool(citadas) or (bool(texto) and not disse_que_nao)
 
 
+def cortar_loop(bruto):
+    """O modelo pequeno às vezes repete a mesma linha sem parar. Devolve o texto sem a repetição, ou None."""
+    linhas = bruto.rstrip("\n").split("\n")
+    if len(linhas) < REPETICOES or not linhas[-1].strip() or len(set(linhas[-REPETICOES:])) > 1:
+        return None
+    ultima = linhas[-1]
+    while linhas and linhas[-1] == ultima:
+        linhas.pop()
+    return "\n".join(linhas)
+
+
 def gerar(pergunta, trechos, ao_atualizar=None):
-    """Pede a resposta ao modelo em streaming. Devolve o texto bruto, o motivo de parada e os timings."""
-    payload = {"messages": montar_mensagens(pergunta, trechos), "temperature": 0, "max_tokens": 900,
-               "stream": True, "chat_template_kwargs": {"enable_thinking": False}}
-    req = urllib.request.Request(f"{URL_LLM}/v1/chat/completions", json.dumps(payload).encode(),
-                                 {"Content-Type": "application/json"})
-    bruto, fim, timings = "", None, {}
-    with urllib.request.urlopen(req, timeout=600) as resp:
-        for linha in resp:
-            linha = linha.decode("utf-8").strip()
-            if not linha.startswith("data: ") or linha == "data: [DONE]":
-                continue
-            dado = json.loads(linha[6:])
-            timings = dado.get("timings", timings)
-            for escolha in dado.get("choices", []):
-                bruto += (escolha.get("delta") or {}).get("content") or ""
-                fim = escolha.get("finish_reason") or fim
-            if ao_atualizar:
-                ao_atualizar(bruto)
+    """Pede a resposta ao modelo em streaming. Devolve o texto bruto, o motivo de parada ("length", "loop"...)
+    e os timings. Se o modelo entrar em loop, tenta mais uma vez sem o cache do servidor e com um pouco de variação."""
+    for extra in ({}, {"temperature": 0.3, "cache_prompt": False}):
+        payload = {"messages": montar_mensagens(pergunta, trechos), "temperature": 0, "max_tokens": 900,
+                   "stream": True, "chat_template_kwargs": {"enable_thinking": False}, **extra}
+        req = urllib.request.Request(f"{URL_LLM}/v1/chat/completions", json.dumps(payload).encode(),
+                                     {"Content-Type": "application/json"})
+        bruto, fim, timings = "", None, {}
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            for linha in resp:
+                linha = linha.decode("utf-8").strip()
+                if not linha.startswith("data: ") or linha == "data: [DONE]":
+                    continue
+                dado = json.loads(linha[6:])
+                timings = dado.get("timings", timings)
+                novo = ""
+                for escolha in dado.get("choices", []):
+                    novo += (escolha.get("delta") or {}).get("content") or ""
+                    fim = escolha.get("finish_reason") or fim
+                bruto += novo
+                if ao_atualizar:
+                    ao_atualizar(bruto)
+                # Confere só as linhas completas, a cada quebra de linha que chega.
+                if "\n" in novo and (sem_loop := cortar_loop(bruto[:bruto.rfind("\n")])) is not None:
+                    bruto, fim = sem_loop, "loop"  # sair do with fecha a conexão e o servidor para de gerar
+                    break
+        if fim != "loop":
+            break
     LOGS.mkdir(exist_ok=True)
     with open(RESPOSTAS, "a", encoding="utf-8") as log:
         log.write(json.dumps({"hora": time.strftime("%Y-%m-%d %H:%M:%S"), "pergunta": pergunta,
-                              "trechos": [rotulo(t) for t in trechos], "resposta": bruto}, ensure_ascii=False) + "\n")
+                              "trechos": [rotulo(t) for t in trechos], "resposta": bruto, "fim": fim}, ensure_ascii=False) + "\n")
     return bruto, fim, timings
 
 
@@ -596,24 +670,26 @@ def mostrar_fontes(fontes, citadas, com_link):
 def mostrar_resposta(bruto, fim, trechos):
     texto, fontes, citadas, achou = interpretar(bruto, trechos)
     console.print(corpo_resposta(texto, achou))
-    if not achou:
-        return
-    if fim == "length":
-        console.print("(resposta cortada pelo limite de tokens)", style="dim")
-    mostrar_fontes(fontes, citadas, com_link=False)
+    if fim in AVISOS_FIM:
+        console.print(AVISOS_FIM[fim], style="dim")
+    if achou:
+        mostrar_fontes(fontes, citadas, com_link=False)
 
 
 def mostrar_busca(r, chars):
     console.print(f"Maior similaridade: PDFs {r['cos_pdf']:.2f} (limiar {LIMIAR_COS:.2f}), "
                   f"ZIM {r['cos_zim']:.2f} (limiar {LIMIAR_ZIM:.2f})", style="dim")
     for t in r["pdf"] + r["zim"]:
-        extra = f"  cos {t['cos']:.2f}" + ("  exato" if t["exato"] else "")
+        extra = f"  cos {t['cos']:.2f}" + (f"  nota {t['nota']:.2f}" if "nota" in t else "") + ("  exato" if t["exato"] else "")
         console.print(Text().append(rotulo(t), style="cyan").append(extra, style="dim"))
         if chars:
             console.print(Text("  " + " ".join(t["texto"][:chars].split()), style="dim"))
 
 
 def mostrar_zim(termo, limite, com_link):
+    if ZIM is None:
+        console.print("Nenhum ZIM instalado. Rode: python instalar.py", style="yellow")
+        return
     resultados = buscar_kiwix(termo, limite)
     if not resultados:
         console.print(Text(f"Nada encontrado para: {termo}"))
@@ -661,9 +737,9 @@ def perguntar(pergunta, limite, estado):
         texto, fontes, citadas, achou = interpretar(bruto, trechos)
         estado["fontes"] = fontes
         live.update(corpo_resposta(texto, achou))
+    if fim in AVISOS_FIM:
+        console.print(AVISOS_FIM[fim], style="dim")
     if achou:
-        if fim == "length":
-            console.print("(resposta cortada pelo limite de tokens)", style="dim")
         mostrar_fontes(fontes, citadas, com_link=True)
     velocidade = f"{timings['predicted_per_second']:.1f} tok/s · " if "predicted_per_second" in timings else ""
     console.print(f"{velocidade}{time.time() - t0:.0f} s", style="dim")
@@ -722,19 +798,24 @@ def ler_linhas():
 
 
 def resumo_acervo():
-    zim = ET.fromstring(http_bytes(f"{URL_KIWIX}/catalog/v2/entries")).findtext(
-        ".//{http://www.w3.org/2005/Atom}entry/{http://www.w3.org/2005/Atom}title")
+    zim = "sem ZIM"
+    if ZIM:
+        zim = "o ZIM " + ET.fromstring(http_bytes(f"{URL_KIWIX}/catalog/v2/entries")).findtext(
+            ".//{http://www.w3.org/2005/Atom}entry/{http://www.w3.org/2005/Atom}title")
     if not DB.exists():
-        return f"ZIM: {zim}. [yellow]Índice dos PDFs não encontrado; rode index.[/]"
+        return f"{zim[0].upper() + zim[1:]}. [yellow]Índice dos PDFs não encontrado; rode index.[/]"
     with contextlib.closing(sqlite3.connect(DB)) as con:
         n, arquivos = con.execute("SELECT count(*), count(DISTINCT arquivo) FROM trechos").fetchone()
-    return f"{n} trechos de {arquivos} PDFs e o ZIM {zim}."
+    return f"{n} trechos de {arquivos} PDFs e {zim}."
 
 
 def cmd_iniciar(args):
     console.print(Panel.fit("[bold]Alexandria[/]  biblioteca offline com IA local", border_style="cyan"))
     with contextlib.ExitStack() as pilha:
-        for nome, servidor in (("ZIM", servidor_kiwix), ("embeddings", servidor_emb), ("modelo", servidor_llm)):
+        for nome, servidor in (("ZIM", servidor_kiwix), ("embeddings", servidor_emb), ("reranker", servidor_rerank),
+                               ("modelo", servidor_llm)):
+            if nome == "ZIM" and ZIM is None:
+                continue
             t0 = time.time()
             with console.status(f"Carregando {nome}…"):
                 pilha.enter_context(servidor())
@@ -756,7 +837,7 @@ def cmd_iniciar(args):
 
 
 def cmd_ask(args):
-    with servidor_emb(), servidor_kiwix():
+    with servidor_emb(), servidor_rerank(), servidor_kiwix():
         r = recuperar(args.pergunta, args.limite)
     trechos = r["trechos"]
     if args.verbose:
@@ -775,7 +856,7 @@ def cmd_ask(args):
 
 
 def cmd_search(args):
-    with servidor_emb(), servidor_kiwix():
+    with servidor_emb(), servidor_rerank(), servidor_kiwix():
         r = recuperar(args.consulta, args.limite)
     mostrar_busca(r, args.trecho)
 
@@ -799,6 +880,7 @@ def cmd_eval(args):
     marcas = {"ok": "[green]✓[/]", "falha": "[red]✗[/]", "?": "[yellow]?[/]"}
     with contextlib.ExitStack() as pilha:
         pilha.enter_context(servidor_emb())
+        pilha.enter_context(servidor_rerank())
         pilha.enter_context(servidor_kiwix())
         if args.completo:
             pilha.enter_context(servidor_llm())
@@ -853,12 +935,12 @@ def main():
     sub = parser.add_subparsers(dest="comando", required=True)
 
     iniciar = sub.add_parser("iniciar", help="modo interativo: sobe os servidores uma vez e responde perguntas")
-    iniciar.add_argument("--limite", type=int, default=6)
+    iniciar.add_argument("--limite", type=int, default=LIMITE, help="máximo de trechos enviados ao modelo")
     iniciar.set_defaults(func=cmd_iniciar)
 
     ask = sub.add_parser("ask", help="responde uma pergunta citando as fontes")
     ask.add_argument("pergunta")
-    ask.add_argument("--limite", type=int, default=6)
+    ask.add_argument("--limite", type=int, default=LIMITE, help="máximo de trechos enviados ao modelo")
     ask.add_argument("--verbose", action="store_true")
     ask.set_defaults(func=cmd_ask)
 
@@ -878,7 +960,7 @@ def main():
 
     avaliar = sub.add_parser("eval", help="mede a busca com as perguntas de avaliacao.json")
     avaliar.add_argument("--completo", action="store_true", help="também gera as respostas e confere as citações")
-    avaliar.add_argument("--limite", type=int, default=6)
+    avaliar.add_argument("--limite", type=int, default=LIMITE, help="máximo de trechos enviados ao modelo")
     avaliar.set_defaults(func=cmd_eval)
 
     bench = sub.add_parser("bench", help="sobe o llama-server e mede tokens/s")

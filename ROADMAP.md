@@ -4,7 +4,7 @@ O Alexandria tem dois lados que usam o mesmo acervo: um **assistente** que vascu
 
 ## Princípios
 
-- **Fácil de instalar:** Python, `pip install -r requirements.txt` e um comando para baixar o resto.
+- **Fácil de instalar:** Python e um comando (`python instalar.py`) para o resto.
 - **Leve:** roda num PC comum (8 GB de VRAM, ou só CPU, mais devagar). Nada de Docker, banco de dados à parte ou framework pesado.
 - **O modelo pequeno recebe menos texto, e mais bem escolhido:** o programa faz o trabalho pesado antes e depois dele.
 - **Medir antes de manter:** cada mudança no assistente passa pelo `eval`.
@@ -22,9 +22,9 @@ O Alexandria tem dois lados que usam o mesmo acervo: um **assistente** que vascu
 ## 1. Instalação fácil
 
 - [x] `requirements.txt`
-- [ ] `python alexandria.py setup`: baixa e confere llama.cpp, kiwix-tools, modelos e dados do OCR, pulando o que já existe
-- [ ] Escolher o modelo e as pastas sem editar o código (opções na linha de comando)
-- [ ] Funcionar sem GPU, com aviso de que fica mais lento
+- [x] `python instalar.py`: instala os pacotes e baixa, confere e continua downloads de llama.cpp, kiwix-tools, modelos, dados do OCR e ZIM, pulando o que já existe
+- [x] Escolher o modelo no instalador, com recomendação pela VRAM e opção de usar um `.gguf` próprio
+- [x] Sem GPU, usar a CPU (falta testar numa máquina sem GPU)
 
 ## 2. Biblioteca que cresce
 
@@ -35,7 +35,7 @@ O Alexandria tem dois lados que usam o mesmo acervo: um **assistente** que vascu
 
 ## 3. Assistente melhor
 
-- [ ] Reranker (Qwen3-Reranker-0.6B, ~600 MB) no próprio llama-server: menos trechos, mais certeiros e resposta mais rápida
+- [x] Reranker (Qwen3-Reranker-0.6B): reordena 8 candidatos e manda ao modelo os 4 melhores
 - [ ] Conversa com memória: perguntas de seguimento como "e sobre os ministros?"
 - [ ] Resumos por capítulo e por livro, gerados com o PC ocioso, para perguntas sobre o livro inteiro
 - [ ] Busca entre idiomas: palavras-chave traduzidas para buscar em ZIMs em inglês
