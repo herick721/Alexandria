@@ -1,6 +1,6 @@
 # Alexandria
 
-Biblioteca offline com IA local. Protótipo em Python, só linha de comando, para Windows (testado com Python 3.13 e uma RX 580 de 8 GB). Os próximos passos estão no [roteiro](ROADMAP.md).
+Biblioteca offline com IA local. Protótipo em Python, só linha de comando, para Windows (testado com Python 3.13). Os próximos passos estão no [roteiro](ROADMAP.md).
 
 ## Instalação
 
