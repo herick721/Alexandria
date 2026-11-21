@@ -1,49 +1,56 @@
 # Alexandria
 
-Biblioteca offline com IA local. Protótipo em Python, só linha de comando, para Windows (testado com Python 3.13). Os próximos passos estão no [roteiro](ROADMAP.md).
+*[Português](README.pt-BR.md)*
 
-## Instalação
+An offline library with a local AI assistant. It answers questions about your PDFs and an offline copy of Stack Overflow in Portuguese, citing the source and page of every claim, and says so when the answer isn't there. Everything runs on your own machine: no cloud, no API keys.
 
-Com Python 3.11 ou mais novo:
+Python prototype, command line only, for Windows (tested with Python 3.13 on an AMD RX 580 with 8 GB). Next steps are in the [roadmap](ROADMAP.md).
+
+The user interface and the answers are in Brazilian Portuguese; the code is in English.
+
+## Install
+
+With Python 3.11 or newer:
 
 ```
 python instalar.py
 ```
 
-O instalador mostra e instala os pacotes Python que faltam. Depois baixa e confere (SHA-256):
-- os programas: llama.cpp (Vulkan), kiwix-tools e os dados do OCR;
-- os modelos: o de linguagem, que você escolhe conforme a sua GPU (ou um `.gguf` que você mesmo baixou para `recursos/`), mais o de embeddings e o de reranking;
-- o ZIM mais recente do Stack Overflow em Português.
+The installer lists and installs the missing Python packages, then downloads and verifies (SHA-256):
+- the programs: llama.cpp (Vulkan), kiwix-tools and the OCR data;
+- the models: the language model, chosen according to your GPU (or a `.gguf` you downloaded into `recursos/` yourself), plus the embedding and reranking models;
+- the latest Stack Overflow in Portuguese ZIM.
 
-Se o download for interrompido, rodar de novo continua de onde parou. Para trocar de modelo, rode o instalador outra vez. Depois, coloque seus PDFs em `recursos/pdfs`.
+Interrupted downloads resume where they stopped. Run the installer again to switch models. Then put your PDFs in `recursos/pdfs`.
 
-## Uso
+## Usage
 
 ```
-python alexandria.py index                # indexa recursos/pdfs (refazer ao mudar os PDFs)
-python alexandria.py iniciar              # modo interativo: carrega tudo uma vez e responde perguntas
-python alexandria.py ask "pergunta"       # uma pergunta só, com as fontes no fim
-python alexandria.py search "consulta"    # trechos mais próximos, sem o modelo
-python alexandria.py zim "termo"          # busca no ZIM: título + trecho
-python alexandria.py eval                 # mede a busca com avaliacao.json (--completo gera as respostas)
-python alexandria.py bench                # mede tokens/s (--ngl 0 usa só a CPU)
+python alexandria.py index                # indexes recursos/pdfs (run again when the PDFs change)
+python alexandria.py iniciar              # interactive mode: loads everything once and answers questions
+python alexandria.py ask "pergunta"       # a single question, with the sources at the end
+python alexandria.py search "consulta"    # closest chunks, without the language model
+python alexandria.py zim "termo"          # ZIM search: title + snippet
+python alexandria.py eval                 # measures retrieval with avaliacao.json (--completo also generates answers)
+python alexandria.py bench                # measures tokens/s (--ngl 0 uses only the CPU)
 ```
 
-A busca junta palavras-chave e embeddings; depois um modelo de reranking lê os 8 melhores candidatos e só os 4 que ele aprovar vão para o modelo de linguagem.
+## How it works
 
-As respostas citam as fontes por número, como `[2]`, e terminam com a lista "Fontes", que traz `[2] arquivo.pdf, p. N` ou o artigo do ZIM. Trechos da mesma página ou do mesmo artigo contam como uma fonte só.
+- **Hybrid retrieval:** SQLite FTS5 keyword search and embeddings (Qwen3-Embedding-0.6B), combined with Reciprocal Rank Fusion. Questions like "lei 15" or "capítulo IV" also get exact-phrase matching.
+- **OCR fallback:** pages whose text can't be extracted go through Tesseract.
+- **Reranking:** a reranker (Qwen3-Reranker-0.6B) reads the 8 best candidates and only the ones it approves, at most 4, reach the language model.
+- **Grounded answers:** a small local model (Qwen3.5-4B by default) answers only from the retrieved chunks. Answers cite sources by number, like `[2]`, and end with a "Fontes" list with `file.pdf, p. N` or the ZIM article. In interactive mode, `/trecho N` shows the exact text behind source N.
+- **Prompt-injection defense:** retrieved text is treated as data. It is wrapped in tags the content can't forge, the model only sees chunk ids, and citations it invents are dropped.
+- **Process safety:** the servers (llama-server and kiwix-serve, ports 18080-18083) are tied to a Windows job object, so they shut down even if the program crashes. While `iniciar` is open, the other commands reuse its servers.
 
-No modo interativo, `/ajuda` lista os comandos e `/trecho N` mostra o texto da fonte N da última resposta.
+Every model answer is logged to `logs/respostas.log` (question, chunks sent and raw text) to investigate odd answers.
 
-Os servidores usam as portas 18080 a 18083. Com o `iniciar` aberto, os outros comandos reaproveitam os servidores dele.
+## Evaluation
 
-Cada resposta do modelo fica em `logs/respostas.log` (pergunta, trechos enviados e texto bruto), para investigar respostas estranhas.
+`avaliacao.json` lists questions and where the answer is: `"file.pdf:page"`, `"zim:word in the title"`, or `[]` when the right answer is "not found". `eval` checks retrieval; `eval --completo` also checks that the model cited the right source.
 
-## Avaliação
+## Limitations
 
-`avaliacao.json` lista perguntas e onde a resposta está: `"arquivo.pdf:página"`, `"zim:palavra do título"` ou `[]` quando a resposta certa é "não achei".
-
-## Limitações
-
-- A página citada é a do arquivo PDF, que pode diferir da impressa no livro.
-- O modelo pode errar ao resumir: confira a fonte citada.
+- The cited page is the PDF file's page, which may differ from the printed page number.
+- The model can make mistakes when summarizing: check the cited source.
