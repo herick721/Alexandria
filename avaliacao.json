@@ -1,0 +1,19 @@
+[
+  {"pergunta": "O que diz a Lei 1 das 48 leis do poder?", "esperado": ["As_48_Leis_do_Poder_completo.pdf:8"]},
+  {"pergunta": "Qual é a primeira lei do poder?", "esperado": ["As_48_Leis_do_Poder_completo.pdf:8"]},
+  {"pergunta": "O que diz a lei 15?", "esperado": ["As_48_Leis_do_Poder_completo.pdf:31"]},
+  {"pergunta": "Por que não se deve ofuscar o brilho do mestre?", "esperado": ["As_48_Leis_do_Poder_completo.pdf:8"]},
+  {"pergunta": "Segundo Maquiavel, é melhor ser amado ou temido?", "esperado": ["As_48_Leis_do_Poder_completo.pdf:27", "principe.pdf:97", "principe.pdf:98"]},
+  {"pergunta": "Como os principados hereditários são mantidos?", "esperado": ["principe.pdf:11"]},
+  {"pergunta": "Do que trata o capítulo 4 de O Príncipe?", "esperado": ["principe.pdf:26"]},
+  {"pergunta": "O que Sun Tzu diz sobre conhecer o inimigo?", "esperado": ["arte-da-guerra.pdf:51", "arte-da-guerra.pdf:131", "arte-da-guerra.pdf:134"]},
+  {"pergunta": "Como funciona a recursividade?", "esperado": ["zim:recursiv"]},
+  {"pergunta": "Como inverter uma string em Python?", "esperado": ["zim:invert"]},
+  {"pergunta": "Como instalar o Docker no Ubuntu?", "esperado": ["zim:docker"]},
+  {"pergunta": "Como ler um arquivo CSV com pandas?", "esperado": ["zim:csv"]},
+  {"pergunta": "Qual é a receita de bolo de cenoura?", "esperado": []},
+  {"pergunta": "Qual era a cor dos olhos de Sun Tzu?", "esperado": []},
+  {"pergunta": "Qual era o número de telefone de Maquiavel?", "esperado": []},
+  {"pergunta": "Quem ganhou a Copa do Mundo de 2014?", "esperado": []},
+  {"pergunta": "O que diz a lei 99?", "esperado": []}
+]
