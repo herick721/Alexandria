@@ -1,8 +1,23 @@
 # Alexandria
 
-Biblioteca offline com IA local. Protótipo em Python, só linha de comando.
+Biblioteca offline com IA local. Protótipo em Python, só linha de comando, para Windows (testado com Python 3.13 e uma RX 580 de 8 GB). Os próximos passos estão no [roteiro](ROADMAP.md).
 
-Requer `numpy`, `PyMuPDF`, `rich`, `prompt_toolkit`, `pywin32` e `beautifulsoup4`. Modelos, ZIM e PDFs ficam em `recursos/`; llama.cpp, Kiwix e os dados de OCR (`por.traineddata`) ficam em `bin/`.
+## Instalação
+
+```
+pip install -r requirements.txt
+```
+
+Depois, coloque estes arquivos nas pastas indicadas (um comando `setup` que faça isso está no roteiro):
+
+| Pasta | Arquivo | Onde baixar |
+|---|---|---|
+| `bin/llama/` | conteúdo de `llama-b12032-bin-win-vulkan-x64.zip` | releases do llama.cpp no GitHub |
+| `bin/kiwix/` | conteúdo de `kiwix-tools_win-i686-3.7.0-2.zip` | download.kiwix.org/release/kiwix-tools |
+| `bin/tessdata/` | `por.traineddata` | github.com/tesseract-ocr/tessdata |
+| `recursos/` | `Qwen3.5-4B-Q4_K_M.gguf` e `Qwen3-Embedding-0.6B-Q8_0.gguf` | Hugging Face |
+| `recursos/` | `pt.stackoverflow.com_mul_all_2026-10.zim` | library.kiwix.org |
+| `recursos/pdfs/` | seus PDFs | |
 
 ## Uso
 

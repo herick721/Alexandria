@@ -1,0 +1,6 @@
+numpy>=2.0
+PyMuPDF>=1.25
+rich>=14.0
+prompt_toolkit>=3.0
+pywin32>=306
+beautifulsoup4>=4.12
