@@ -19,6 +19,8 @@ O instalador mostra e instala os pacotes Python que faltam. Depois baixa e confe
 
 Se o download for interrompido, rodar de novo continua de onde parou. Para trocar de modelo, rode o instalador outra vez. Depois, coloque seus PDFs em `recursos/pdfs`.
 
+O instalador guarda as escolhas em `dados/config.json`. Um ajuste ali é manual: `contexto_busca` (padrão 4096) é o contexto dos servidores de embeddings e de reranking. Cada 4096 a mais custa cerca de 1 GB de memória de vídeo para os dois juntos. Diminua se o modelo de linguagem não couber na memória de vídeo; abaixo de 4096, os trechos mais longos podem não caber e a busca pode falhar.
+
 ## Uso
 
 ```

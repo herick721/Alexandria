@@ -285,6 +285,7 @@ def main():
 
     DATA.mkdir(exist_ok=True)
     config.update(modelo=model["file"], zim=zim, gpu=gpu is not None)
+    config.setdefault("contexto_busca", 4096)  # manual setting, see the README
     CONFIG_FILE.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
     (RESOURCES / "pdfs").mkdir(parents=True, exist_ok=True)
     print(f"\nPronto. Modelo: {model['name']}. ZIM: {zim or 'nenhum'}.")

@@ -55,6 +55,10 @@ EMBEDDING_MODEL = RESOURCES / "Qwen3-Embedding-0.6B-Q8_0.gguf"
 RERANK_MODEL = RESOURCES / "qwen3-reranker-0.6b-q8_0.gguf"
 ZIM = RESOURCES / CONFIG["zim"] if CONFIG.get("zim") else max(RESOURCES.glob("*.zim"), default=None)
 GPU_LAYERS = 99 if CONFIG.get("gpu", True) else 0
+# Context of the embedding and reranking servers (shared by their 4 slots); manual setting in config.json.
+# Each server costs ~0.5 GB of VRAM per 4096 tokens; 4096 leaves room for a 9B language model.
+# Below 4096 the longest chunks may not fit in a slot.
+SEARCH_CTX = int(CONFIG.get("contexto_busca", 4096))
 PORT_LLM = 18080
 PORT_KIWIX = 18081
 PORT_EMB = 18082
@@ -227,17 +231,24 @@ def llm_server(ctx=8192, gpu_layers=GPU_LAYERS, reuse=True):
     return server_process(cmd, PORT_LLM, "llama-server", f"{URL_LLM}/health", reuse=reuse)
 
 
+def search_ctx_args():
+    """Context and batch flags for the embedding and reranking servers. Each input must fit in one ubatch and
+    in one slot, so both are a quarter of the context."""
+    slot = str(SEARCH_CTX // 4)
+    return ["-c", str(SEARCH_CTX), "-b", slot, "-ub", slot, "--parallel", "4"]
+
+
 def embedding_server():
     require(LLAMA_SERVER, EMBEDDING_MODEL)
     cmd = [str(LLAMA_SERVER), "-m", str(EMBEDDING_MODEL), "--host", "127.0.0.1", "--port", str(PORT_EMB),
-           "-ngl", str(GPU_LAYERS), "--embedding", "-c", "8192", "-b", "2048", "-ub", "2048", "--parallel", "4"]
+           "-ngl", str(GPU_LAYERS), "--embedding", *search_ctx_args()]
     return server_process(cmd, PORT_EMB, "llama-embedding", f"{URL_EMB}/health")
 
 
 def rerank_server():
     require(LLAMA_SERVER, RERANK_MODEL)
     cmd = [str(LLAMA_SERVER), "-m", str(RERANK_MODEL), "--host", "127.0.0.1", "--port", str(PORT_RERANK),
-           "-ngl", str(GPU_LAYERS), "--reranking", "-c", "8192", "-b", "2048", "-ub", "2048", "--parallel", "4"]
+           "-ngl", str(GPU_LAYERS), "--reranking", *search_ctx_args()]
     return server_process(cmd, PORT_RERANK, "llama-rerank", f"{URL_RERANK}/health")
 
 

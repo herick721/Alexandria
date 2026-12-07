@@ -40,7 +40,7 @@ Alexandria has two sides that share the same collection: an **assistant** that s
 - [ ] Chapter and book summaries, generated while the PC is idle, for questions about a whole book
 - [ ] Cross-language search: keywords translated to search English ZIMs
 - [ ] Multi-step research mode for comparisons and broad questions (optional, slower)
-- [ ] Test Qwen3.5-9B
+- [x] Test a 9B model (Qwen3.5-9B based): 17/17 in the eval, but ~25% slower; the 4B stays the default. It only fits next to the search servers with `contexto_busca` at 4096
 
 ## 4. Offline browser
 

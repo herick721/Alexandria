@@ -4,7 +4,7 @@
 
 An offline library with a local AI assistant. It answers questions about your PDFs and an offline copy of Stack Overflow in Portuguese, citing the source and page of every claim, and says so when the answer isn't there. Everything runs on your own machine: no cloud, no API keys.
 
-Python prototype, command line only, for Windows (tested with Python 3.13 on an AMD RX 580 with 8 GB). Next steps are in the [roadmap](ROADMAP.md).
+Python prototype, command line only, for Windows (tested with Python 3.13). Next steps are in the [roadmap](ROADMAP.md).
 
 The user interface and the answers are in Brazilian Portuguese; the code is in English.
 
@@ -22,6 +22,8 @@ The installer lists and installs the missing Python packages, then downloads and
 - the latest Stack Overflow in Portuguese ZIM.
 
 Interrupted downloads resume where they stopped. Run the installer again to switch models. Then put your PDFs in `recursos/pdfs`.
+
+The installer saves its choices in `dados/config.json`. One setting there is manual: `contexto_busca` (default 4096) is the context of the embedding and reranking servers. Each extra 4096 costs about 1 GB of video memory for the two together. Lower it if the language model doesn't fit in video memory; below 4096, the longest chunks may not fit and the search may fail.
 
 ## Usage
 
