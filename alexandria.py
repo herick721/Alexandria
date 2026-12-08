@@ -87,7 +87,7 @@ MIN_COS = 0.50
 MIN_COS_ZIM = 0.60  # in the ZIM, programming questions scored 0.73-0.78 and unanswerable ones up to 0.55
 ZIM_ARTICLES = 4
 ZIM_CHUNKS = 12
-RERANK_CANDIDATES = 8  # the reranker takes ~0.4 s per chunk on an RX 580
+RERANK_CANDIDATES = 8  # the reranker takes ~0.4 s per chunk on a mid-range GPU
 MIN_RERANK = 0.25  # scores are almost always close to 0 or to 1
 LOOP_LINES = 6  # identical consecutive lines that count as the model looping
 LIMIT = 4  # chunks sent to the model: with the reranker, the best 4 are enough and the prompt stays small
@@ -668,7 +668,7 @@ def search_zim(question, q, limit):
     if not candidates:
         return [], 0.0
 
-    # Keyword pre-selection: each embedding costs ~0.25 s on an RX 580.
+    # Keyword pre-selection: each embedding costs ~0.25 s on a mid-range GPU.
     def points(c):
         text = strip_accents(c["text"].lower())
         return sum(strip_accents(t) in text for t in terms)
