@@ -395,7 +395,7 @@ def search_zims(portuguese):
 def choose_zim(current):
     """Returns (ZIM file to use or None, item to download or None)."""
     print("Um ZIM é a cópia offline de um site, como a Wikipédia. O Alexandria pesquisa nele junto com os seus\n"
-          "PDFs, um ZIM por vez. Um .zim que você baixar por conta própria (library.kiwix.org) e puser em\n"
+          "documentos, um ZIM por vez. Um .zim que você baixar por conta própria (library.kiwix.org) e puser em\n"
           "recursos também aparece aqui.")
     downloaded = {zim_base(p.name): p.name for p in sorted(RESOURCES.glob("*.zim"))}  # newest version of each
     portuguese = catalog(lang="por", count=-1)
@@ -431,7 +431,7 @@ def choose_zim(current):
             print(f"  {key:>2}  {o['description']} ({readable(size)})" + (f" [{', '.join(tags)}]" if tags else ""))
         if portuguese is not None:
             print("   b  Buscar outro no catálogo do Kiwix")
-        print("   n  Nenhum: usar só os PDFs")
+        print("   n  Nenhum: usar só os seus documentos")
         choice = ask(f"Escolha [{default}]: ", default)
         result = None
         if choice == "n":
@@ -454,7 +454,7 @@ def folder_size(path):
 
 def show_disk(download):
     """Draws the disk as a bar: other programs, Alexandria's essential files (programs, models, index), the user's
-    files (PDFs and ZIMs), this download and the space left. Returns False when the download does not fit."""
+    files (documents and ZIMs), this download and the space left. Returns False when the download does not fit."""
     disk = shutil.disk_usage(ROOT)
     yours = folder_size(RESOURCES / "pdfs") + sum(p.stat().st_size for p in RESOURCES.glob("*.zim"))
     essential = folder_size(ROOT) - yours
@@ -465,7 +465,7 @@ def show_disk(download):
     cells = [max(round(size / disk.total * width), 1) if size else 0 for _, size in parts]
     cells[0] = max(width - sum(cells[1:]), 0)  # the other programs absorb the rounding
     print(f"Disco {ROOT.anchor}  {''.join(char * n for (char, _), n in zip(parts, cells))}  {readable(disk.total)}")
-    print(f"  ▓ Alexandria: {readable(essential)} (programas e modelos)   ▒ seus PDFs e ZIMs: {readable(yours)}")
+    print(f"  ▓ Alexandria: {readable(essential)} (programas e modelos)   ▒ seus documentos e ZIMs: {readable(yours)}")
     print(f"  + este download: {readable(download)}   ░ livre depois: {readable(max(free_after, 0))}" if download
           else f"  ░ livre: {readable(disk.free)}")
     if free_after < 0:
@@ -530,8 +530,8 @@ def main():
     if previous and previous != zim and (RESOURCES / previous).exists():
         print(f"O ZIM anterior continua em recursos\\{previous}; apague-o se quiser liberar espaço.")
     print("Para abrir o Alexandria, dê dois cliques em Alexandria.bat (ou rode: python alexandria.py).\n"
-          "Coloque seus PDFs em recursos\\pdfs, ou arraste-os para o Alexandria.bat: os novos entram na busca\n"
-          "sozinhos quando o Alexandria abre.")
+          "Coloque seus documentos (PDF, EPUB, DOCX, TXT, Markdown, HTML) em recursos\\pdfs, ou arraste-os para o\n"
+          "Alexandria.bat: os novos entram na busca sozinhos quando o Alexandria abre.")
     print("Para trocar de modelo ou de ZIM, rode o instalador de novo.")
 
 

@@ -34,8 +34,9 @@ Alexandria has two sides that share the same collection: an **assistant** that s
 
 - [x] Incremental import: only new or changed PDFs, subfolders included, automatically when Alexandria opens or when PDFs are dropped on `Alexandria.bat`
 - [ ] A `biblioteca/` folder at the top, easier to find than `recursos/pdfs`
-- [ ] EPUB (PyMuPDF already opens it), TXT, Markdown and HTML
-- [ ] Title, author, chapters and printed page, to cite "O Príncipe (Maquiavel), cap. XVII, p. 97"
+- [x] EPUB, DOCX, TXT, Markdown and HTML, with no extra package
+- [x] Chapter or section of each chunk, from the PDF bookmarks, the EPUB table of contents or the headings, in the citation and in the embedding
+- [ ] Title, author and printed page, to cite "O Príncipe (Maquiavel), cap. XVII, p. 97"
 - [ ] Smaller vectors (fewer dimensions, 8 bits), so a large collection fits in memory, still with SQLite and numpy
 
 ## 3. A better assistant
@@ -45,8 +46,8 @@ Alexandria has two sides that share the same collection: an **assistant** that s
 - [ ] Chapter and book summaries, generated while the PC is idle, for questions about a whole book
 - [ ] Cross-language search: keywords translated to search English ZIMs
 - [ ] Multi-step research mode for comparisons and broad questions (optional, slower)
-- [ ] Less weight for introductions and translator notes, found by the PDF bookmarks: at most 1 such chunk per answer, labeled as commentary for the model (in one book, the introduction filled almost a quarter of the chunks sent)
-- [ ] Exact-phrase hits still need the reranker's approval: "Livro I" in a question pulled chunks from another book that scored 0
+- [x] Less weight for introductions and translator notes, found by the section titles: at most 1 such chunk per answer, labeled as commentary for the model (in one book, the introduction filled almost a quarter of the chunks sent)
+- [x] Exact-phrase hits come first only in the book the question is about: "Livro I" in a question pulled chunks from another book that scored 0
 - [x] Test a 9B model (Qwen3.5-9B based): 17/17 in the eval, but ~25% slower; the 4B stays the default. It only fits next to the search servers with `contexto_busca` at 4096
 
 ## 4. Offline browser

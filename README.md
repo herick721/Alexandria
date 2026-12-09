@@ -2,7 +2,7 @@
 
 *[Português](README.pt-BR.md)*
 
-An offline library with a local AI assistant. It answers questions about your PDFs and an offline copy of a website, such as Wikipedia (a ZIM file from the Kiwix catalog), citing the source and page of every claim, and says so when the answer isn't there. Everything runs on your own machine: no cloud, no API keys.
+An offline library with a local AI assistant. It answers questions about your documents (PDF, EPUB, DOCX, TXT, Markdown and HTML) and an offline copy of a website, such as Wikipedia (a ZIM file from the Kiwix catalog), citing the source and page or chapter of every claim, and says so when the answer isn't there. Everything runs on your own machine: no cloud, no API keys.
 
 Python prototype, command line only, for Windows (tested with Python 3.13). Next steps are in the [roadmap](ROADMAP.md).
 
@@ -23,16 +23,16 @@ The installer lists and installs the missing Python packages, then downloads and
 
 Before downloading, it shows how much disk space the downloads take and how much will be left. Interrupted downloads resume where they stopped. Run the installer again to switch models or ZIMs.
 
-Then put your PDFs in `recursos/pdfs` (subfolders are fine), or drop PDFs and folders on `Alexandria.bat`. New and changed PDFs join the search by themselves when Alexandria opens.
+Then put your documents in `recursos/pdfs` (subfolders are fine; the folder keeps that name for every format), or drop files and folders on `Alexandria.bat`. New and changed documents join the search by themselves when Alexandria opens.
 
 ## Usage
 
-Double-click `Alexandria.bat` to open the interactive mode, or drop PDFs and folders on it to import them. From a terminal:
+Double-click `Alexandria.bat` to open the interactive mode, or drop documents and folders on it to import them. From a terminal:
 
 ```
 python alexandria.py                      # interactive mode (same as "start"): loads everything once and answers questions
-python alexandria.py import               # prepares the PDFs in recursos/pdfs for search (only new or changed ones)
-python alexandria.py import "book.pdf"    # copies a PDF, or a folder of PDFs, to recursos/pdfs and imports it
+python alexandria.py import               # prepares the documents in recursos/pdfs for search (only new or changed ones)
+python alexandria.py import "book.epub"   # copies a document, or a folder of them, to recursos/pdfs and imports it
 python alexandria.py ask "pergunta"       # a single question, with the sources at the end
 python alexandria.py search "consulta"    # closest chunks, without the language model
 python alexandria.py zim "termo"          # ZIM search: title + snippet
@@ -46,15 +46,18 @@ In interactive mode, `/help` lists the commands, `/source N` shows the text of s
 
 - `dados/config.json` keeps the installer's choices: `modelo` (a `.gguf` in `recursos/`), `zim` (a `.zim` in `recursos/`, or `null` for none) and `gpu`. One setting there is manual: `contexto_busca` (default 4096) is the context of the embedding and reranking servers. Each extra 4096 costs about 1 GB of video memory for the two together. Lower it if the language model doesn't fit in video memory; below 4096, the longest chunks may not fit and the search may fail.
 - `search` shows the chunks found and their similarity, without the language model; `ask --verbose` also shows the similarities, the chunks and the raw answer.
-- `import --rebuild` reads every PDF again, from scratch.
+- `import --rebuild` reads every document again, from scratch.
 - `logs/` keeps each server's log and `respostas.log`, with every model answer (question, chunks sent and raw text), to investigate odd answers.
 
 ## How it works
 
-- **Hybrid retrieval:** SQLite FTS5 keyword search and embeddings (Qwen3-Embedding-0.6B), combined with Reciprocal Rank Fusion. Questions like "lei 15" or "capítulo IV" also get exact-phrase matching.
+- **Formats:** PDFs are read page by page with PyMuPDF; EPUB, DOCX, TXT, Markdown and HTML with the standard library and Beautiful Soup, with no extra package.
+- **Chapters:** each chunk keeps its chapter or section, taken from the PDF's bookmarks, the EPUB's table of contents or the headings of the other formats. The title goes into the chunk's embedding and into the citation.
+- **Hybrid retrieval:** SQLite FTS5 keyword search and embeddings (Qwen3-Embedding-0.6B), combined with Reciprocal Rank Fusion. Questions like "lei 15" or "capítulo IV" also get exact-phrase matching, which puts the chunk first only in the book the question is about (the one of the best chunk the reranker approved).
+- **Introductions and notes weigh less:** they summarize the book in the words of the question and used to crowd out the work itself. Sections titled introduction, preface, notes, table of contents, index or bibliography give at most 1 chunk per answer, and the model is told that this text may be by a translator or editor.
 - **OCR fallback:** pages whose text can't be extracted go through Tesseract.
 - **Reranking:** a reranker (Qwen3-Reranker-0.6B) reads the 8 best candidates and only the ones it approves, at most 4, reach the language model.
-- **Grounded answers:** a small local model (Qwen3.5-4B by default) answers only from the retrieved chunks. Answers cite sources by number, like `[2]`, and end with a "Fontes" list with `file.pdf, p. N` or the ZIM article. In interactive mode, `/source N` shows the exact text behind source N.
+- **Grounded answers:** a small local model (Qwen3.5-4B by default) answers only from the retrieved chunks. Answers cite sources by number, like `[2]`, and end with a "Fontes" list with `file.pdf, chapter, p. N`, `book.epub, chapter` or the ZIM article. In interactive mode, `/source N` shows the exact text behind source N.
 - **Prompt-injection defense:** retrieved text is treated as data. It is wrapped in tags the content can't forge, the model only sees chunk ids, and citations it invents are dropped.
 - **Process safety:** the servers (llama-server and kiwix-serve, ports 18080-18083) are tied to a Windows job object, so they shut down even if the program crashes. While the interactive mode is open, the other commands reuse its servers.
 
@@ -65,10 +68,12 @@ python alexandria.py eval                 # measures retrieval with avaliacao.js
 python alexandria.py bench                # measures tokens/s (--ngl 0 uses only the CPU)
 ```
 
-`avaliacao.json` lists questions and where the answer is: `"file.pdf:page"`, `"zim:word in the title"`, or `[]` when the right answer is "not found". `eval` checks retrieval; `eval --full` also checks that the model cited the right source.
+`avaliacao.json` lists questions and where the answer is: `"file.pdf:page"`, `"book.epub:word in the chapter title"` for files without pages, `"zim:word in the title"`, or `[]` when the right answer is "not found". `eval` checks retrieval; `eval --full` also checks that the model cited the right source.
 
 ## Limitations
 
-- The cited page is the PDF file's page, which may differ from the printed page number.
+- The cited page is the PDF file's page, which may differ from the printed page number. EPUB and the other formats have no fixed pages, so they are cited by chapter or section.
+- A PDF without bookmarks has no chapters in its citations, and its introduction counts as ordinary text.
+- EPUBs protected by DRM can't be read.
 - The model can make mistakes when summarizing: check the cited source.
 - One ZIM at a time. Retrieval was tuned and evaluated with the Stack Overflow ZIM and checked with a small Wikipedia ZIM (chemistry articles); the full Wikipedia hasn't been measured yet.

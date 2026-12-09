@@ -1,5 +1,5 @@
 @echo off
-rem Alexandria: double-click to open the interactive mode; drop PDFs or folders on this file to import them.
+rem Alexandria: double-click to open the interactive mode; drop documents or folders on this file to import them.
 chcp 65001 > nul
 cd /d "%~dp0"
 set "PY=python"

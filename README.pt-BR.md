@@ -2,7 +2,7 @@
 
 *[English](README.md)*
 
-Biblioteca offline com IA local. Protótipo em Python, só linha de comando, para Windows (testado com Python 3.13). Os próximos passos estão no [roteiro](ROADMAP.md) (em inglês).
+Biblioteca offline com IA local. Responde perguntas sobre os seus documentos (PDF, EPUB, DOCX, TXT, Markdown e HTML) e sobre a cópia offline de um site, como a Wikipédia, citando a fonte e a página ou o capítulo. Protótipo em Python, só linha de comando, para Windows (testado com Python 3.13). Os próximos passos estão no [roteiro](ROADMAP.md) (em inglês).
 
 ## Instalação
 
@@ -19,16 +19,16 @@ O instalador mostra e instala os pacotes Python que faltam. Depois baixa e confe
 
 Antes de baixar, ele mostra quanto espaço os downloads ocupam e quanto vai sobrar no disco. Se o download for interrompido, rodar de novo continua de onde parou. Para trocar de modelo ou de ZIM, rode o instalador outra vez.
 
-Depois, coloque seus PDFs em `recursos/pdfs` (pode usar subpastas) ou arraste PDFs e pastas para o `Alexandria.bat`. Os PDFs novos e os alterados entram na busca sozinhos quando o Alexandria abre.
+Depois, coloque seus documentos em `recursos/pdfs` (pode usar subpastas; a pasta mantém esse nome para todos os formatos) ou arraste arquivos e pastas para o `Alexandria.bat`. Os documentos novos e os alterados entram na busca sozinhos quando o Alexandria abre.
 
 ## Uso
 
-Dê dois cliques em `Alexandria.bat` para abrir o modo interativo, ou arraste PDFs e pastas para ele para importá-los. No terminal:
+Dê dois cliques em `Alexandria.bat` para abrir o modo interativo, ou arraste documentos e pastas para ele para importá-los. No terminal:
 
 ```
 python alexandria.py                      # modo interativo (o mesmo que "start"): carrega tudo uma vez e responde perguntas
-python alexandria.py import               # prepara para a busca os PDFs de recursos/pdfs (só os novos ou mudados)
-python alexandria.py import "livro.pdf"   # copia um PDF, ou uma pasta de PDFs, para recursos/pdfs e importa
+python alexandria.py import               # prepara para a busca os documentos de recursos/pdfs (só os novos ou mudados)
+python alexandria.py import "livro.epub"  # copia um documento, ou uma pasta deles, para recursos/pdfs e importa
 python alexandria.py ask "pergunta"       # uma pergunta só, com as fontes no fim
 python alexandria.py search "consulta"    # trechos mais próximos, sem o modelo
 python alexandria.py zim "termo"          # busca no ZIM: título + trecho
@@ -36,9 +36,11 @@ python alexandria.py zim "termo"          # busca no ZIM: título + trecho
 
 Os comandos e a ajuda estão em inglês, e cada comando também aceita o nome em português: `iniciar`, `importar`, `perguntar`, `buscar`, `avaliar` e `medir`, além de `--limite`, `--completo` e as outras opções antigas. `python alexandria.py -h` lista os comandos, e `python alexandria.py ask -h` explica as opções de um deles.
 
-A busca junta palavras-chave e embeddings; depois um modelo de reranking lê os 8 melhores candidatos e só os 4 que ele aprovar vão para o modelo de linguagem.
+A busca junta palavras-chave e embeddings; depois um modelo de reranking lê os 8 melhores candidatos e só os 4 que ele aprovar vão para o modelo de linguagem. Perguntas como "lei 15" ou "capítulo IV" também buscam a frase exata, que só passa na frente no livro de que a pergunta trata.
 
-As respostas citam as fontes por número, como `[2]`, e terminam com a lista "Fontes", que traz `[2] arquivo.pdf, p. N` ou o artigo do ZIM. Trechos da mesma página ou do mesmo artigo contam como uma fonte só.
+Cada trecho guarda o capítulo ou a seção de onde veio: dos marcadores do PDF, do sumário do EPUB ou dos títulos nos outros formatos. Introdução, prefácio, notas, sumário, índice e bibliografia pesam menos: entra no máximo 1 trecho deles por resposta, e o modelo é avisado de que esse texto pode ser do tradutor ou do editor, não do autor.
+
+As respostas citam as fontes por número, como `[2]`, e terminam com a lista "Fontes", que traz `[2] arquivo.pdf, capítulo, p. N`, `livro.epub, capítulo` ou o artigo do ZIM. Trechos da mesma página ou do mesmo artigo contam como uma fonte só.
 
 No modo interativo, `/help` lista os comandos, `/source N` mostra o texto da fonte N da última resposta, `/search` lista os trechos mais próximos e `/exit` encerra. `/ajuda`, `/trecho`, `/busca` e `/sair` também funcionam.
 
@@ -46,7 +48,7 @@ No modo interativo, `/help` lista os comandos, `/source N` mostra o texto da fon
 
 - `dados/config.json` guarda as escolhas do instalador: `modelo` (um `.gguf` em `recursos/`), `zim` (um `.zim` em `recursos/`, ou `null` para nenhum) e `gpu`. Um ajuste ali é manual: `contexto_busca` (padrão 4096) é o contexto dos servidores de embeddings e de reranking. Cada 4096 a mais custa cerca de 1 GB de memória de vídeo para os dois juntos. Diminua se o modelo de linguagem não couber na memória de vídeo; abaixo de 4096, os trechos mais longos podem não caber e a busca pode falhar.
 - `search` mostra os trechos encontrados e a similaridade de cada um, sem o modelo de linguagem; `ask --verbose` também mostra as similaridades, os trechos e a resposta bruta.
-- `import --rebuild` lê todos os PDFs de novo, do zero.
+- `import --rebuild` lê todos os documentos de novo, do zero.
 - `logs/` guarda o registro de cada servidor e o `respostas.log`, com cada resposta do modelo (pergunta, trechos enviados e texto bruto), para investigar respostas estranhas.
 
 Os servidores usam as portas 18080 a 18083. Com o modo interativo aberto, os outros comandos reaproveitam os servidores dele.
@@ -58,10 +60,12 @@ python alexandria.py eval                 # mede a busca com avaliacao.json (--f
 python alexandria.py bench                # mede tokens/s (--ngl 0 usa só a CPU)
 ```
 
-`avaliacao.json` lista perguntas e onde a resposta está: `"arquivo.pdf:página"`, `"zim:palavra do título"` ou `[]` quando a resposta certa é "não achei".
+`avaliacao.json` lista perguntas e onde a resposta está: `"arquivo.pdf:página"`, `"livro.epub:palavra do título do capítulo"` para arquivos sem páginas, `"zim:palavra do título"` ou `[]` quando a resposta certa é "não achei".
 
 ## Limitações
 
-- A página citada é a do arquivo PDF, que pode diferir da impressa no livro.
+- A página citada é a do arquivo PDF, que pode diferir da impressa no livro. EPUB e os outros formatos não têm páginas fixas, então são citados pelo capítulo ou seção.
+- Um PDF sem marcadores não tem capítulos nas citações, e a introdução dele conta como texto normal.
+- EPUBs protegidos por DRM não podem ser lidos.
 - O modelo pode errar ao resumir: confira a fonte citada.
 - Um ZIM por vez. A busca foi ajustada e avaliada com o ZIM do Stack Overflow e conferida com um ZIM pequeno da Wikipédia (artigos de química); a Wikipédia completa ainda não foi medida.
