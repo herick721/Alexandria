@@ -23,7 +23,7 @@ The installer lists and installs the missing Python packages, then downloads and
 
 Before downloading, it shows how much disk space the downloads take and how much will be left. Interrupted downloads resume where they stopped. Run the installer again to switch models or ZIMs.
 
-Then put your documents in `recursos/pdfs` (subfolders are fine; the folder keeps that name for every format), or drop files and folders on `Alexandria.bat`. New and changed documents join the search by themselves when Alexandria opens.
+Then put your documents in the `biblioteca` folder, next to `Alexandria.bat` (subfolders are fine), or drop files and folders on `Alexandria.bat`. New and changed documents join the search by themselves when Alexandria opens. If you used an earlier version, there is nothing to do: the documents in `recursos/pdfs` move there by themselves.
 
 ## Usage
 
@@ -31,8 +31,8 @@ Double-click `Alexandria.bat` to open the interactive mode, or drop documents an
 
 ```
 python alexandria.py                      # interactive mode (same as "start"): loads everything once and answers questions
-python alexandria.py import               # prepares the documents in recursos/pdfs for search (only new or changed ones)
-python alexandria.py import "book.epub"   # copies a document, or a folder of them, to recursos/pdfs and imports it
+python alexandria.py import               # prepares the documents in biblioteca for search (only new or changed ones)
+python alexandria.py import "book.epub"   # copies a document, or a folder of them, to biblioteca and imports it
 python alexandria.py ask "pergunta"       # a single question, with the sources at the end
 python alexandria.py search "consulta"    # closest chunks, without the language model
 python alexandria.py zim "termo"          # ZIM search: title + snippet
@@ -40,11 +40,11 @@ python alexandria.py zim "termo"          # ZIM search: title + snippet
 
 `python alexandria.py -h` lists the commands, and `python alexandria.py ask -h` explains the options of one. The Portuguese names also work: `iniciar`, `importar`, `perguntar`, `buscar`, `avaliar` and `medir`, plus `--limite`, `--completo` and the other old options.
 
-In interactive mode, `/help` lists the commands, `/source N` shows the text of source N of the last answer, `/search` lists the closest chunks and `/exit` quits. `/ajuda`, `/trecho`, `/busca` and `/sair` also work.
+In interactive mode, `/help` lists the commands, `/source N` shows the text of source N of the last answer, `/search` lists the closest chunks and `/exit` quits. `/library` numbers your documents and the ZIM; `/off 2` leaves item 2 out of the answers and `/on 2` brings it back (a range like `1-3`, a folder or part of a name also work, and `/on all` turns everything on). The choice is remembered the next time. `/ajuda`, `/trecho`, `/busca`, `/biblioteca`, `/desligar`, `/ligar` and `/sair` also work.
 
 ### For advanced users
 
-- `dados/config.json` keeps the installer's choices: `modelo` (a `.gguf` in `recursos/`), `zim` (a `.zim` in `recursos/`, or `null` for none) and `gpu`. One setting there is manual: `contexto_busca` (default 4096) is the context of the embedding and reranking servers. Each extra 4096 costs about 1 GB of video memory for the two together. Lower it if the language model doesn't fit in video memory; below 4096, the longest chunks may not fit and the search may fail.
+- `dados/config.json` keeps the installer's choices: `modelo` (a `.gguf` in `recursos/`), `zim` (a `.zim` in `recursos/`, or `null` for none) and `gpu`; `desligados` lists what was turned off with `/off`. One setting there is manual: `contexto_busca` (default 4096) is the context of the embedding and reranking servers. Each extra 4096 costs about 1 GB of video memory for the two together. Lower it if the language model doesn't fit in video memory; below 4096, the longest chunks may not fit and the search may fail.
 - `search` shows the chunks found and their similarity, without the language model; `ask --verbose` also shows the similarities, the chunks and the raw answer.
 - `import --rebuild` reads every document again, from scratch.
 - `logs/` keeps each server's log and `respostas.log`, with every model answer (question, chunks sent and raw text), to investigate odd answers.

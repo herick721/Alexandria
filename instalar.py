@@ -456,7 +456,8 @@ def show_disk(download):
     """Draws the disk as a bar: other programs, Alexandria's essential files (programs, models, index), the user's
     files (documents and ZIMs), this download and the space left. Returns False when the download does not fit."""
     disk = shutil.disk_usage(ROOT)
-    yours = folder_size(RESOURCES / "pdfs") + sum(p.stat().st_size for p in RESOURCES.glob("*.zim"))
+    yours = (folder_size(ROOT / "biblioteca") + folder_size(RESOURCES / "pdfs")  # pdfs: before biblioteca
+             + sum(p.stat().st_size for p in RESOURCES.glob("*.zim")))
     essential = folder_size(ROOT) - yours
     free_after = disk.free - download
     parts = [("█", max(disk.used - essential - yours, 0)), ("▓", essential), ("▒", yours), ("+", download),
@@ -525,12 +526,12 @@ def main():
     config.update(modelo=model["file"], zim=zim, gpu=gpu is not None)
     config.setdefault("contexto_busca", 4096)  # manual setting, see the README
     CONFIG_FILE.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
-    (RESOURCES / "pdfs").mkdir(parents=True, exist_ok=True)
+    (ROOT / "biblioteca").mkdir(exist_ok=True)
     print(f"\nPronto. Modelo: {model['name']}. ZIM: {zim or 'nenhum'}.")
     if previous and previous != zim and (RESOURCES / previous).exists():
         print(f"O ZIM anterior continua em recursos\\{previous}; apague-o se quiser liberar espaço.")
     print("Para abrir o Alexandria, dê dois cliques em Alexandria.bat (ou rode: python alexandria.py).\n"
-          "Coloque seus documentos (PDF, EPUB, DOCX, TXT, Markdown, HTML) em recursos\\pdfs, ou arraste-os para o\n"
+          "Coloque seus documentos (PDF, EPUB, DOCX, TXT, Markdown, HTML) na pasta biblioteca, ou arraste-os para o\n"
           "Alexandria.bat: os novos entram na busca sozinhos quando o Alexandria abre.")
     print("Para trocar de modelo ou de ZIM, rode o instalador de novo.")
 

@@ -43,7 +43,8 @@ from rich.text import Text
 ROOT = Path(__file__).resolve().parent
 RESOURCES = ROOT / "recursos"
 LOGS = ROOT / "logs"
-LIBRARY = RESOURCES / "pdfs"  # the folder keeps its old name, although it holds other formats too
+LIBRARY = ROOT / "biblioteca"
+OLD_LIBRARY = RESOURCES / "pdfs"  # where the documents lived before biblioteca; move_old_library() brings them over
 # Formats the import reads. PDF goes through PyMuPDF; the others through the standard library and bs4.
 FORMATS = {".pdf", ".epub", ".docx", ".txt", ".md", ".markdown", ".html", ".htm"}
 FORMAT_NAMES = "PDF, EPUB, DOCX, TXT, Markdown, HTML"
@@ -71,6 +72,9 @@ GPU_LAYERS = 99 if CONFIG.get("gpu", True) else 0
 # Each server costs ~0.5 GB of VRAM per 4096 tokens; 4096 leaves room for a 9B language model.
 # Below 4096 the longest chunks may not fit in a slot.
 SEARCH_CTX = int(CONFIG.get("contexto_busca", 4096))
+# Documents and ZIMs turned off with /off (names as /library lists them): they stay in the index, but the answers
+# leave them out.
+OFF = set(CONFIG.get("desligados", []))
 PORT_LLM = 18080
 PORT_KIWIX = 18081
 PORT_EMB = 18082
@@ -144,14 +148,18 @@ HELP = """[bold]Commands[/]
   [cyan]/source N[/]    [dim]/trecho N[/]     shows the text of source N of the last answer
   [cyan]/search text[/] [dim]/busca texto[/]  lists the closest passages, without the model
   [cyan]/zim term[/]    [dim]/zim termo[/]    searches articles in the ZIM
+  [cyan]/library[/]     [dim]/biblioteca[/]   lists your documents and the ZIM, numbered, and which ones are on
+  [cyan]/off N[/]       [dim]/desligar N[/]   leaves items out of the answers ("2 5", "1-3", a folder, part of a name)
+  [cyan]/on N[/]        [dim]/ligar N[/]      brings them back; "/on all" turns everything on
   [cyan]/help[/]        [dim]/ajuda[/]        shows this list
   [cyan]/exit[/]        [dim]/sair[/]         quits and stops the servers (or Ctrl+D)
 Ctrl+C stops an answer in progress; ↑↓ browse the history.
 The Portuguese names, in gray, also work."""
-COMMANDS = ["/help", "/search ", "/source ", "/zim ", "/exit"]
+COMMANDS = ["/help", "/search ", "/source ", "/zim ", "/library", "/on ", "/off ", "/exit"]
 # The interactive commands are in English; their Portuguese names still work.
 COMMAND_ALIASES = {"/ajuda": "/help", "/trecho": "/source", "/busca": "/search", "/buscar": "/search",
-                   "/sair": "/exit", "/quit": "/exit"}
+                   "/sair": "/exit", "/quit": "/exit", "/biblioteca": "/library", "/ligar": "/on",
+                   "/desligar": "/off"}
 
 # Portuguese (plus a few English) function words, used to classify pages and to pick search keywords.
 COMMON_WORDS = set("a o e de da do que em um uma os as para com não no na se por the of and to".split())
@@ -380,8 +388,34 @@ def is_document(path):
 
 
 def library_files():
-    """Documents of recursos/pdfs, subfolders included, as {name relative to recursos/pdfs: path}."""
+    """Documents of biblioteca, subfolders included, as {name relative to biblioteca: path}."""
     return {p.relative_to(LIBRARY).as_posix(): p for p in sorted(LIBRARY.rglob("*")) if is_document(p)}
+
+
+def move_old_library():
+    """Documents lived in recursos/pdfs before the biblioteca folder. Moves them over keeping names and dates, so
+    the index stays valid and nothing is imported again. What can't be moved (the same name already in biblioteca,
+    or a file open in another program) stays there, and the user is told."""
+    if not OLD_LIBRARY.is_dir():
+        return
+    LIBRARY.mkdir(exist_ok=True)
+    moved, kept = 0, []
+    for entry in sorted(OLD_LIBRARY.iterdir()):
+        try:
+            if (LIBRARY / entry.name).exists():  # rename() would replace a file on some systems
+                raise FileExistsError(entry.name)
+            entry.rename(LIBRARY / entry.name)
+            moved += 1
+        except OSError:
+            kept.append(entry.name)
+    with contextlib.suppress(OSError):
+        OLD_LIBRARY.rmdir()  # only when empty
+    if moved:
+        console.print("Seus documentos agora ficam na pasta biblioteca, ao lado do Alexandria.bat (antes ficavam "
+                      "em recursos\\pdfs).")
+    if kept:
+        console.print(Text("Não consegui mover para a pasta biblioteca (ficou em recursos\\pdfs, fora da busca; mova "
+                           f"à mão): {', '.join(kept)}.", style="yellow"))
 
 
 def open_index():
@@ -666,7 +700,7 @@ def plural(n, word):
 
 
 def import_library(rebuild=False):
-    """Brings the index up to date with recursos/pdfs: reads only new or changed documents and drops the ones that
+    """Brings the index up to date with biblioteca: reads only new or changed documents and drops the ones that
     left the folder. Each document is saved as soon as it is ready, so an interrupted import resumes where it
     stopped. Needs the embedding server. Returns how many documents were read."""
     if rebuild:
@@ -713,7 +747,7 @@ def import_library(rebuild=False):
 
 
 def copy_to_library(paths):
-    """Copies the given documents, or the documents inside the given folders, to recursos/pdfs (a folder keeps its
+    """Copies the given documents, or the documents inside the given folders, to biblioteca (a folder keeps its
     name, as a subfolder). Returns how many files were copied."""
     LIBRARY.mkdir(parents=True, exist_ok=True)
     copied = 0
@@ -741,7 +775,7 @@ def copy_to_library(paths):
             shutil.copy2(file, dest)
             copied += 1
     if copied:
-        console.print(f"{copied} arquivo{'s' * (copied > 1)} copiado{'s' * (copied > 1)} para recursos\\pdfs.")
+        console.print(f"{copied} arquivo{'s' * (copied > 1)} copiado{'s' * (copied > 1)} para a pasta biblioteca.")
     return copied
 
 
@@ -754,12 +788,123 @@ def library_stats():
     return files, chunks
 
 
+def indexed_documents():
+    """Documents in the index, in the order /library numbers them: the ones at the top of biblioteca first, then
+    each subfolder."""
+    if not DB.exists():
+        return []
+    with contextlib.closing(open_index()) as con:
+        names = [n for (n,) in con.execute("SELECT arquivo FROM arquivos")]
+    return sorted(names, key=lambda n: (posixpath.dirname(n) != "", posixpath.dirname(n).lower(), n.lower()))
+
+
+def library_items():
+    """What /on and /off can turn off, as {name: what the user reads}: the documents, then the ZIM."""
+    items = {name: name for name in indexed_documents()}
+    if ZIM:
+        items[ZIM.name] = zim_title()
+    return items
+
+
+def show_library():
+    """/library: the documents and the ZIM, numbered for /on and /off, with a ✓ on the ones the answers use."""
+    items = library_items()
+    if not items:
+        console.print(library_summary())
+        return
+    docs = [n for n in items if ZIM is None or n != ZIM.name]
+    width = len(str(len(items)))
+
+    def line(n, name, shown, indent=""):
+        off = name in OFF
+        console.print(Text.assemble(f"  {indent}{n:>{width}} ", ("✗", "red") if off else ("✓", "green"),
+                                    " ", (shown, "dim" if off else "")))
+
+    if docs:
+        console.print(f"[bold]Documentos[/] [dim]({sum(n not in OFF for n in docs)} de {len(docs)} na busca)[/]")
+    folder = ""
+    for n, name in enumerate(docs, 1):
+        if posixpath.dirname(name) != folder:
+            folder = posixpath.dirname(name)
+            console.print(Text(f"  {folder}/", style="bold"))
+        line(n, name, posixpath.basename(name), "  " * bool(folder))
+    if ZIM:
+        console.print("[bold]Acervo offline[/]")
+        line(len(items), ZIM.name, items[ZIM.name])
+    console.print("/off 2 tira o item 2 das respostas; /on 2 traz de volta. Vale também \"1-3\", uma pasta ou parte "
+                  "do nome.", style="dim")
+
+
+def pick_items(arg, items):
+    """The items /on and /off refer to: /library numbers and ranges ("2 5", "1-3"), "all", a subfolder or part of a
+    name ("republica"), without accents or case. Returns the names, or a message saying why there are none."""
+    names = list(items)
+    tokens = re.split(r"[\s,;]+", arg.strip())
+    if all(re.fullmatch(r"\d+(-\d+)?", t) for t in tokens):
+        picked = []
+        for t in tokens:
+            a, _, b = t.partition("-")
+            a, b = sorted((int(a), int(b or a)))
+            if a < 1 or b > len(names):
+                return [], f"Não há item {b if a >= 1 else a}: /library mostra os números, de 1 a {len(names)}."
+            picked += names[a - 1:b]
+        return picked, ""
+    text = strip_accents(arg.strip().lower()).rstrip("/")
+    if text in ("all", "todos", "tudo"):
+        return names, ""
+    folder = [n for n in names if strip_accents(n.lower()).startswith(text + "/")]
+    if folder:
+        return folder, ""
+    found = [n for n in names if text in strip_accents(f"{n} {items[n]}".lower())]
+    if len(found) == 1:
+        return found, ""
+    if not found:
+        return [], f"Nenhum item tem \"{arg}\" no nome: /library mostra a lista."
+    shown = ", ".join(items[n] for n in found)
+    return [], f"Mais de um item tem \"{arg}\" no nome ({shown}): use o número de /library."
+
+
+def switch(arg, on):
+    """/on and /off: puts documents or the ZIM back in the answers or leaves them out, and saves the choice in
+    config.json for the next time."""
+    items = library_items()
+    if not items:
+        console.print(library_summary())
+        return
+    names, problem = pick_items(arg, items)
+    if problem:
+        console.print(Text(problem, style="yellow"))
+        return
+    changed = [n for n in names if (n in OFF) == on]
+    if on:
+        OFF.difference_update(names)
+    else:
+        OFF.update(names)
+    OFF.intersection_update(items)  # forgets documents that left the library
+    config = json.loads(CONFIG_FILE.read_text(encoding="utf-8")) if CONFIG_FILE.exists() else {}
+    config["desligados"] = sorted(OFF)
+    CONFIG_FILE.parent.mkdir(exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+    verb = "ligado" if on else "desligado"
+    if not changed:
+        console.print(f"Nada mudou: já estava{'m' * (len(names) > 1)} {verb}{'s' * (len(names) > 1)}.", style="dim")
+    else:
+        console.print(Text(f"{items[changed[0]]}: {verb}." if len(changed) == 1 else f"{len(changed)} itens {verb}s."))
+    console.print(library_summary())
+
+
+def off_note(where=""):
+    """After "not found": reminds that the items turned off were left out of the search."""
+    if OFF:
+        console.print(f"Há itens desligados, fora da busca: /library{where} mostra quais.", style="dim")
+
+
 def cmd_import(args):
     if args.paths:
         copy_to_library(args.paths)
     if not library_files():
-        console.print(f"Ainda não há documentos na biblioteca. Coloque seus arquivos ({FORMAT_NAMES}) em "
-                      "recursos\\pdfs ou arraste-os para o Alexandria.bat (ou rode: python alexandria.py import "
+        console.print(f"Ainda não há documentos na biblioteca. Coloque seus arquivos ({FORMAT_NAMES}) na "
+                      "pasta biblioteca ou arraste-os para o Alexandria.bat (ou rode: python alexandria.py import "
                       "caminho\\do\\arquivo).")
         return
     changed, removed = library_changes()
@@ -814,7 +959,10 @@ def search_docs(question, q, limit):
     if not DB.exists():
         return [], 0.0
     con = open_index()  # adds the section columns to an index made before them
-    rows = con.execute("SELECT id, emb FROM trechos ORDER BY id").fetchall()
+    off = sorted(OFF)  # turned off with /off
+    marks = ",".join("?" * len(off))
+    skip = f"rowid NOT IN (SELECT id FROM trechos WHERE arquivo IN ({marks}))"
+    rows = con.execute(f"SELECT id, emb FROM trechos WHERE arquivo NOT IN ({marks}) ORDER BY id", off).fetchall()
     if not rows:
         con.close()
         return [], 0.0
@@ -829,16 +977,16 @@ def search_docs(question, q, limit):
     terms = keywords(question)
     if terms:
         query = " OR ".join(f'"{t}"' for t in terms)
-        found = con.execute("SELECT rowid FROM fts WHERE fts MATCH ? ORDER BY rank LIMIT ?",
-                            (query, CANDIDATES)).fetchall()
+        found = con.execute(f"SELECT rowid FROM fts WHERE fts MATCH ? AND {skip} ORDER BY rank LIMIT ?",
+                            (query, *off, CANDIDATES)).fetchall()
         for pos, (i,) in enumerate(found):
             points[i] = points.get(i, 0) + 1 / (RRF_K + pos + 1)
 
     exact = set()
     phrases = numbered_phrases(question)
     if phrases:
-        found = con.execute("SELECT rowid FROM fts WHERE fts MATCH ? ORDER BY rank LIMIT ?",
-                            (" OR ".join(sorted(phrases)), CANDIDATES)).fetchall()
+        found = con.execute(f"SELECT rowid FROM fts WHERE fts MATCH ? AND {skip} ORDER BY rank LIMIT ?",
+                            (" OR ".join(sorted(phrases)), *off, CANDIDATES)).fetchall()
         for pos, (i,) in enumerate(found):
             exact.add(i)
             points[i] = points.get(i, 0) + EXACT_WEIGHT / (RRF_K + pos + 1)
@@ -901,7 +1049,7 @@ def zim_title():
 def search_zim(question, q, limit):
     """Searches kiwix, splits the best articles into chunks and sorts them by similarity to the question."""
     terms = keywords(question)
-    articles = search_kiwix(" ".join(terms), ZIM_ARTICLES) if terms and ZIM else []
+    articles = search_kiwix(" ".join(terms), ZIM_ARTICLES) if terms and ZIM and ZIM.name not in OFF else []
     candidates = []
     for article in articles:
         title, posts, qa = read_article(article["link"])
@@ -1190,12 +1338,13 @@ def show_chunk(sources, arg):
 
 def searching_label():
     """'Buscando nos documentos e em "Wikipédia"…', naming only what the library holds."""
-    places = ["nos documentos"] * bool(library_stats()[0]) + [f"em \"{zim_title()}\""] * bool(ZIM)
+    places = (["nos documentos"] * any(n not in OFF for n in indexed_documents())
+              + [f"em \"{zim_title()}\""] * bool(ZIM and ZIM.name not in OFF))
     return f"Buscando {' e '.join(places) or 'na biblioteca'}…"
 
 
 def warn_library():
-    """Warns once, before searching, when documents of recursos/pdfs are not in the index yet (or nothing is
+    """Warns once, before searching, when documents of biblioteca are not in the index yet (or nothing is
     there)."""
     changed, removed = library_changes()
     if changed or removed:
@@ -1204,8 +1353,8 @@ def warn_library():
                       "busca. Para incluir, abra o modo interativo (python alexandria.py) ou rode: python "
                       "alexandria.py import", style="yellow")
     elif not library_stats()[0] and ZIM is None:
-        console.print(f"A biblioteca está vazia: coloque seus arquivos ({FORMAT_NAMES}) em recursos\\pdfs ou escolha "
-                      "um acervo offline no instalador (python instalar.py).", style="yellow")
+        console.print(f"A biblioteca está vazia: coloque seus arquivos ({FORMAT_NAMES}) na pasta biblioteca ou "
+                      "escolha um acervo offline no instalador (python instalar.py).", style="yellow")
 
 
 def ask_question(question, limit, state):
@@ -1216,6 +1365,7 @@ def ask_question(question, limit, state):
     if not chunks:
         console.print(NOT_FOUND, style="yellow")
         console.print("/search mostra os trechos mais próximos.", style="dim")
+        off_note()
         return
     with Live(Spinner("dots", Text("Escrevendo…", style="dim")), console=console, refresh_per_second=10) as live:
         def update(raw):
@@ -1231,6 +1381,8 @@ def ask_question(question, limit, state):
         console.print(FINISH_NOTES[finish], style="dim")
     if found:
         show_sources(sources, cited, with_link=True)
+    else:
+        off_note()
     speed = f" · {timings['predicted_per_second']:.1f} tokens/s" if "predicted_per_second" in timings else ""
     console.print(f"{time.time() - t0:.0f} s{speed}", style="dim")
 
@@ -1251,6 +1403,13 @@ def run_line(line, state, limit):
         show_chunk(state["sources"], rest)
     elif command in ("/search", "/zim") and not rest:
         console.print(f"Uso: {typed} texto", style="dim")
+    elif command == "/library":
+        show_library()
+    elif command in ("/on", "/off") and not rest:
+        console.print(f"Uso: {typed} seguido do número do item, de uma pasta ou de parte do nome (veja /library)",
+                      style="dim")
+    elif command in ("/on", "/off"):
+        switch(rest, command == "/on")
     elif command == "/search":
         with console.status("Buscando…"):
             r = retrieve(rest, limit)
@@ -1291,10 +1450,13 @@ def read_lines():
 def library_summary():
     """One line (rich markup) on what the library holds, naming only what exists."""
     files, chunks = library_stats()
-    parts = [f"{plural(files, 'documento')} [dim]({chunks} trechos)[/]"] * bool(files)
-    parts += [f"o acervo \"{escape(zim_title())}\""] * bool(ZIM)
+    off = sum(n in OFF for n in indexed_documents()) if OFF and files else 0
+    note = f", {plural(off, 'desligado')}" if off else ""
+    parts = [f"{plural(files, 'documento')} [dim]({chunks} trechos{note})[/]"] * bool(files)
+    if ZIM:
+        parts.append(f"o acervo \"{escape(zim_title())}\"" + " [dim](desligado)[/]" * (ZIM.name in OFF))
     if not parts:
-        return (f"[yellow]A biblioteca está vazia. Coloque seus arquivos ({FORMAT_NAMES}) em recursos\\pdfs (ou "
+        return (f"[yellow]A biblioteca está vazia. Coloque seus arquivos ({FORMAT_NAMES}) na pasta biblioteca (ou "
                 "arraste-os para o Alexandria.bat) e abra de novo, ou escolha um acervo offline no instalador.[/]")
     return "Biblioteca: " + " e ".join(parts) + "."
 
@@ -1345,6 +1507,7 @@ def cmd_ask(args):
                            style="dim"))
     if not chunks:
         console.print(NOT_FOUND)
+        off_note(", no modo interativo,")
         return
     with llm_server():
         raw, finish, _ = generate(args.question, chunks)
@@ -1384,6 +1547,9 @@ def matches(expected, c):
 
 def cmd_eval(args):
     cases = json.loads(EVAL_FILE.read_text(encoding="utf-8"))
+    if OFF:
+        console.print("(o eval usa a biblioteca inteira, inclusive o que está desligado no /library)", style="dim")
+        OFF.clear()
     count = {"ok": 0, "falha": 0, "?": 0}
     marks = {"ok": "[green]✓[/]", "falha": "[red]✗[/]", "?": "[yellow]?[/]"}
     with contextlib.ExitStack() as stack:
@@ -1439,6 +1605,7 @@ def cmd_bench(args):
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    move_old_library()
     # Commands and options are in English; their Portuguese names also work and come second in the help.
     parser = argparse.ArgumentParser(
         prog="python alexandria.py", usage="%(prog)s [command] [options]",
@@ -1482,10 +1649,10 @@ def main():
     zim.set_defaults(func=cmd_zim)
 
     imports = sub.add_parser("import", aliases=["importar"],
-                             help=f"imports documents ({FORMAT_NAMES}): copies the given files to recursos/pdfs "
-                                  "and prepares for search only what is new or changed")
+                             help=f"imports documents ({FORMAT_NAMES}): copies the given files to the biblioteca "
+                                  "folder and prepares for search only what is new or changed")
     imports.add_argument("paths", nargs="*", metavar="file",
-                         help="documents or folders to copy; with nothing, just checks recursos/pdfs")
+                         help="documents or folders to copy; with nothing, just checks the biblioteca folder")
     imports.add_argument("--rebuild", "--refazer", action="store_true", help="rebuilds the whole index")
     imports.set_defaults(func=cmd_import)
 

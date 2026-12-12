@@ -33,7 +33,8 @@ Alexandria has two sides that share the same collection: an **assistant** that s
 ## 2. A growing library
 
 - [x] Incremental import: only new or changed PDFs, subfolders included, automatically when Alexandria opens or when PDFs are dropped on `Alexandria.bat`
-- [ ] A `biblioteca/` folder at the top, easier to find than `recursos/pdfs`
+- [x] A `biblioteca/` folder at the top, easier to find than `recursos/pdfs`
+- [x] Turn documents and the ZIM on and off (`/library`, `/on`, `/off` in `start`, by number, folder or part of the name), remembered between sessions, with no re-import
 - [x] EPUB, DOCX, TXT, Markdown and HTML, with no extra package
 - [x] Chapter or section of each chunk, from the PDF bookmarks, the EPUB table of contents or the headings, in the citation and in the embedding
 - [ ] Title, author and printed page, to cite "O Príncipe (Maquiavel), cap. XVII, p. 97"
@@ -42,7 +43,7 @@ Alexandria has two sides that share the same collection: an **assistant** that s
 ## 3. A better assistant
 
 - [x] Reranker (Qwen3-Reranker-0.6B): reorders 8 candidates and sends the best 4 to the model
-- [ ] Conversation memory: follow-up questions like "e sobre os ministros?"
+- [ ] Optional chat mode (`/chat` in `start`): follow-up questions like "e sobre os ministros?" are rewritten as full questions before the search; the default mode stays one question at a time
 - [ ] Chapter and book summaries, generated while the PC is idle, for questions about a whole book
 - [ ] Cross-language search: keywords translated to search English ZIMs
 - [ ] Multi-step research mode for comparisons and broad questions (optional, slower)
@@ -52,7 +53,7 @@ Alexandria has two sides that share the same collection: an **assistant** that s
 
 ## 4. Offline browser
 
-- [ ] Several ZIMs (Wikipedia, Wiktionary, DevDocs...) searched in parallel
+- [ ] Several ZIMs (Wikipedia, Wiktionary, DevDocs...) searched in parallel, each one turned on and off like the books
 - [ ] Download and update ZIMs from the Kiwix catalog when online
 - [ ] Save web pages into the library
 - [ ] Wish list: what the assistant couldn't find, to download later
