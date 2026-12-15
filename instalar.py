@@ -2,9 +2,11 @@
 a ZIM. Uses only the standard library, so it runs before any package is installed. Safe to run again: it skips
 whatever is already there. Messages are in Portuguese, like the rest of the user interface.
 
-alexandria.py imports it for the ZIM menu, the Kiwix catalog and the downloads (/download)."""
+alexandria.py imports it for the ZIM menu, the Kiwix catalog and the downloads (/download), and for the models by
+API: the providers, the API keys and the menu that chooses where each model runs (/models)."""
 import argparse
 import contextlib
+import getpass
 import hashlib
 import importlib.util
 import json
@@ -26,6 +28,8 @@ RESOURCES = ROOT / "recursos"
 BIN = ROOT / "bin"
 DATA = ROOT / "dados"
 CONFIG_FILE = DATA / "config.json"
+# API keys, as NAME=value lines. Outside git (.gitignore); a variable already set in the environment wins.
+ENV_FILE = ROOT / ".env"
 HEADERS = {"User-Agent": "Alexandria-instalador"}
 
 # Imported module -> pip package (the same ones as in requirements.txt).
@@ -77,6 +81,107 @@ RERANKER = hf("ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF", "a02f48bb4f057028298c21f
 # Video memory taken by the embedding and reranking servers and by the language model's context (rough estimate,
 # with contexto_busca at 4096): a model file bigger than the GPU memory minus this may not fit.
 VRAM_RESERVE = 2e9
+
+# The three models, by their key in config.json ("modelos"), with what the user reads about each one. Each runs on
+# this PC (the llama-server, the default) or by API, at any provider that speaks the OpenAI API.
+ROLES = {"linguagem": "modelo de linguagem", "busca": "modelo de busca (embeddings)",
+         "selecao": "modelo de seleção de trechos (reranker)"}
+ROLE_TASKS = {"linguagem": "escreve as respostas",
+              "busca": "acha os trechos parecidos com a pergunta",
+              "selecao": "lê os trechos achados e escolhe os que respondem à pergunta"}
+LOCAL_NAMES = {"busca": "Qwen3-Embedding-0.6B", "selecao": "Qwen3-Reranker-0.6B"}
+CUSTOM = "personalizado"  # any other server that speaks the OpenAI API: the user types its address
+# Where the key of a custom server is kept, one per model, since each may be a different server.
+CUSTOM_KEYS = {"linguagem": "ALEXANDRIA_LLM_KEY", "busca": "ALEXANDRIA_EMBEDDING_KEY",
+               "selecao": "ALEXANDRIA_RERANK_KEY"}
+
+
+def suggestion(model, note, **extra):
+    """A model suggested in the menu. extra may carry what the search needs to know about it: "min_cos" and
+    "min_cos_zim" (the similarity thresholds of an embedding model), "min_score" (a reranker's), "dims" (numbers of
+    each vector kept; 0 keeps them all) and "query" or "passage" ({"prefix", "extra"}: how the question and the
+    chunks are sent)."""
+    return {"model": model, "note": note, **extra}
+
+
+# Providers reached by API, the most popular first. "key" is the environment variable (or line of .env) with the
+# API key; None for programs on this PC that need none. Each model list holds suggestions, the first being the
+# default; the menu also lists every model the provider offers, or takes any name typed. Model names change often:
+# a suggestion that left the provider is reported by the API, and the user picks another one.
+PROVIDERS = {
+    "openrouter": {
+        "name": "OpenRouter", "url": "https://openrouter.ai/api/v1", "key": "OPENROUTER_API_KEY",
+        "site": "https://openrouter.ai/keys",
+        "description": "centenas de modelos de várias empresas, vários grátis; uma chave só serve para os três",
+        # Tested 2026-12 with eval --full: Nemotron Super 16 of 17, Nemotron Ultra 15 of 17 (both stricter than the
+        # local model on a near answer: Docker "no Mint" for a question about Ubuntu). Gemma was congested at Google
+        # (a limit shared by all its free users) for the whole test.
+        "linguagem": [suggestion("nvidia/nemotron-3.5-super-vl:free", "grátis"),
+                      suggestion("google/gemma-4-31b-it:free", "grátis; às vezes congestionado"),
+                      suggestion("nvidia/nemotron-3-ultra-550b-a55b:free", "grátis, maior e mais lento")],
+        # Thresholds measured with eval --verbose (2026-12): the expected chunks scored 0.46-0.76 in the documents
+        # (the exact phrases, 0.33-0.41) and 0.62-0.68 in the ZIM; questions about something else scored at most
+        # 0.27 and 0.39. The reranker gave 0.10-0.17 to the expected chunks and at most 0.07 to the others.
+        "busca": [suggestion("nvidia/nemotron-3.5-embed-1b:free", "grátis", min_cos=0.35, min_cos_zim=0.50),
+                  suggestion("qwen/qwen3-embedding-8b", "US$ 0,01 por milhão de tokens; da família do modelo local"),
+                  suggestion("openai/text-embedding-3-small", "US$ 0,02 por milhão de tokens")],
+        "selecao": [suggestion("nvidia/nemotron-3.5-rerank-8b:free", "grátis", min_score=0.085),
+                    suggestion("cohere/rerank-5-fast", "US$ 0,02 por milhão de tokens"),
+                    suggestion("qwen/qwen3-reranker-0.6b", "o mesmo modelo que roda no PC")]},
+    "openai": {
+        "name": "OpenAI", "url": "https://api.openai.com/v1", "key": "OPENAI_API_KEY",
+        "site": "https://platform.openai.com/api-keys", "description": "os modelos do ChatGPT; pago por uso",
+        "linguagem": [suggestion("gpt-6-luna", "o mais barato"), suggestion("gpt-5.4-mini", "barato")],
+        "busca": [suggestion("text-embedding-3-small", "barato"), suggestion("text-embedding-3-large", "melhor")]},
+    "gemini": {
+        "name": "Google Gemini", "url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "key": "GEMINI_API_KEY", "site": "https://aistudio.google.com/apikey",
+        "description": "os modelos Gemini, do Google; tem cota grátis",
+        "linguagem": [suggestion("gemini-flash-latest", "o Flash mais novo"),
+                      suggestion("gemini-flash-lite-latest", "mais rápido e mais barato")],
+        "busca": [suggestion("gemini-embedding-001", "")]},
+    "anthropic": {
+        "name": "Anthropic (Claude)", "url": "https://api.anthropic.com/v1", "key": "ANTHROPIC_API_KEY",
+        "site": "https://console.anthropic.com/settings/keys", "description": "os modelos Claude; pago por uso",
+        "linguagem": [suggestion("claude-haiku-5-5", "rápido e barato"), suggestion("claude-sonnet-5-5", "melhor")]},
+    "groq": {
+        "name": "Groq", "url": "https://api.groq.com/openai/v1", "key": "GROQ_API_KEY",
+        "site": "https://console.groq.com/keys", "description": "modelos abertos, muito rápidos; tem cota grátis",
+        "linguagem": [suggestion("openai/gpt-oss-120b", ""), suggestion("llama-3.3-70b-versatile", "")]},
+    "deepseek": {
+        "name": "DeepSeek", "url": "https://api.deepseek.com/v1", "key": "DEEPSEEK_API_KEY",
+        "site": "https://platform.deepseek.com/api_keys", "description": "barato",
+        "linguagem": [suggestion("deepseek-chat", "")]},
+    "mistral": {
+        "name": "Mistral", "url": "https://api.mistral.ai/v1", "key": "MISTRAL_API_KEY",
+        "site": "https://console.mistral.ai/api-keys", "description": "empresa europeia; tem cota grátis",
+        "linguagem": [suggestion("mistral-small-latest", "barato"), suggestion("mistral-medium-latest", "melhor")],
+        "busca": [suggestion("mistral-embed", "", dims=0)]},
+    "jina": {
+        "name": "Jina AI", "url": "https://api.jina.ai/v1", "key": "JINA_API_KEY",
+        "site": "https://jina.ai/api-dashboard",
+        "description": "especialista em busca; dá uma chave de teste grátis",
+        "busca": [suggestion("jina-embeddings-v3", "", query={"extra": {"task": "retrieval.query"}},
+                             passage={"extra": {"task": "retrieval.passage"}})],
+        "selecao": [suggestion("jina-reranker-v3", ""), suggestion("jina-reranker-v2-base-multilingual", "")]},
+    "cohere": {
+        "name": "Cohere", "url": "https://api.cohere.com/v2", "key": "COHERE_API_KEY",
+        "site": "https://dashboard.cohere.com/api-keys",
+        "description": "rerankers conhecidos; tem chave de teste grátis",
+        "selecao": [suggestion("rerank-v3.5", "")], "models_url": "https://api.cohere.com/v1/models?endpoint=rerank"},
+    "ollama": {
+        "name": "Ollama", "url": "http://localhost:11434/v1", "key": None, "site": "https://ollama.com",
+        "description": "programa que roda modelos no seu PC; precisa estar aberto",
+        "linguagem": [], "busca": [suggestion("qwen3-embedding:0.6b", "da família do modelo local")]},
+    "lmstudio": {
+        "name": "LM Studio", "url": "http://localhost:1234/v1", "key": None, "site": "https://lmstudio.ai",
+        "description": "programa que roda modelos no seu PC; ligue o servidor dele",
+        "linguagem": [], "busca": []},
+}
+# Words in model names that tell what a model does, to list only the ones that fit (providers list all together).
+ROLE_WORDS = {"busca": re.compile(r"embed", re.I), "selecao": re.compile(r"rerank", re.I)}
+NOT_CHAT = re.compile(r"embed|rerank|whisper|tts|dall-e|image|moderation|audio|realtime|transcribe|speech|guard",
+                      re.I)
 
 CATALOG = "https://opds.library.kiwix.org/catalog/v2/entries"
 ATOM = "{http://www.w3.org/2005/Atom}"
@@ -308,6 +413,400 @@ def choose_model(gpu, current, requested):
             return options[choice]
         else:
             print(f"Responda um número de 1 a {len(options)}, ou o.")
+
+
+def load_env():
+    """Reads the API keys of .env into the environment, without replacing a variable that is already set."""
+    if not ENV_FILE.exists():
+        return
+    for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+        name, sep, value = line.strip().partition("=")
+        if sep and name and not name.startswith("#"):
+            os.environ.setdefault(name.strip(), value.strip().strip("\"'"))
+
+
+def save_key(name, value):
+    """Saves an API key in .env, replacing an older one, and in the environment of this run."""
+    lines = ENV_FILE.read_text(encoding="utf-8").splitlines() if ENV_FILE.exists() else []
+    lines = [line for line in lines if line.partition("=")[0].strip() != name] + [f"{name}={value}"]
+    ENV_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with contextlib.suppress(OSError):
+        ENV_FILE.chmod(0o600)
+    os.environ[name] = value
+
+
+def role_setup(config, role):
+    """How one of the three models runs, from config.json's "modelos": {"local": True} for the llama-server on this
+    PC (the default), or the provider's name, address, model and the variable with its key ("key", None when it
+    needs none). What config.json sets for the role ("limiar", "limiar_zim", "dimensoes") comes along, over what
+    the suggestion of that model says."""
+    choice = (config.get("modelos") or {}).get(role) or {}
+    provider = choice.get("provedor", "local")
+    setup = {"role": role, "provider": provider, "local": provider == "local"}
+    if not setup["local"]:
+        known = PROVIDERS.get(provider, {})
+        url = (choice.get("url") or known.get("url") or "").rstrip("/")
+        model = choice.get("modelo") or ""
+        setup.update(url=url, model=model, key=choice.get("chave", known.get("key")), site=known.get("site"),
+                     name=known.get("name") or urllib.parse.urlsplit(url).netloc or url or provider,
+                     models_url=known.get("models_url"))
+        # The paid version of a free model (the same name without ":free") is the same model, with the same
+        # thresholds.
+        same = model.removesuffix(":free")
+        setup.update({k: v for k, v in next((m for m in known.get(role, [])
+                                             if m["model"].removesuffix(":free") == same), {}).items()
+                      if k not in ("model", "note")})
+        setup["label"] = f"{setup['name']}: {model}"
+    own = {"limiar": "min_score" if role == "selecao" else "min_cos", "limiar_zim": "min_cos_zim", "dimensoes": "dims"}
+    setup.update({ours: choice[theirs] for theirs, ours in own.items() if theirs in choice})
+    return setup
+
+
+def api_key(setup):
+    """The API key of a model by API, from the environment or .env; None when it needs none or it is missing."""
+    return os.environ.get(setup["key"]) if setup.get("key") else None
+
+
+def api_headers(setup, key=None):
+    """Headers of a request to a provider: the key as a bearer token (Anthropic also wants it in its own header)."""
+    key = key or api_key(setup)
+    headers = {"User-Agent": "Alexandria", "X-Title": "Alexandria"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+        if setup.get("provider") == "anthropic":
+            headers.update({"x-api-key": key, "anthropic-version": "2023-06-01"})
+    return headers
+
+
+def api_get(setup, url, key=None, timeout=30):
+    with urllib.request.urlopen(urllib.request.Request(url, headers=api_headers(setup, key)), timeout=timeout) as r:
+        return json.load(r)
+
+
+def provider_models(setup, role):
+    """The provider's models that can do the role, for the menu, as [(name, note)]: on OpenRouter the free ones
+    first, marked. Providers list all their models together, so the names tell which ones fit. Raises OSError
+    (urllib's errors) or ValueError when the list can't be read."""
+    if setup["provider"] == "openrouter":
+        path = {"linguagem": "models", "busca": "embeddings/models", "selecao": "models?output_modalities=rerank"}
+        items = api_get(setup, f"{setup['url']}/{path[role]}")["data"]
+
+        def fits(m):
+            outputs = (m.get("architecture") or {}).get("output_modalities") or []
+            if role == "linguagem":
+                return "text" in outputs and not NOT_CHAT.search(m["id"])
+            return role == "busca" or "rerank" in outputs or ROLE_WORDS[role].search(m["id"])
+
+        def free(m):
+            prices = [v for k, v in (m.get("pricing") or {}).items() if k in ("prompt", "completion", "request")]
+            return bool(prices) and all(float(v or 0) == 0 for v in prices)
+        models = [(m["id"], "grátis" if free(m) else "") for m in items if fits(m)]
+        return sorted(models, key=lambda m: not m[1])
+    data = api_get(setup, setup.get("models_url") or f"{setup['url']}/models")
+    names = [m.get("id") or m.get("name") or "" for m in data.get("data") or data.get("models") or []]
+    names = [n.removeprefix("models/") for n in names if n]  # Gemini names its models "models/gemini-..."
+    if role == "linguagem":
+        return [(n, "") for n in names if not NOT_CHAT.search(n)]
+    if setup["provider"] == "cohere":
+        return [(n, "") for n in names]
+    fit = [(n, "") for n in names if ROLE_WORDS[role].search(n)]
+    return fit or [(n, "") for n in names]  # a server of one model may not say what it does
+
+
+def check_key(setup, key):
+    """Checks a key with the provider, when it can be checked for free. Returns what is wrong with it, or ''."""
+    url = (f"{setup['url']}/key" if setup["provider"] == "openrouter"
+           else setup.get("models_url") or f"{setup['url']}/models")
+    try:
+        api_get(setup, url, key)
+    except urllib.error.HTTPError as error:
+        if error.code in (401, 403):
+            return f"{setup['name']} recusou essa chave. Confira se copiou a chave inteira."
+    except (OSError, ValueError):
+        print(f"Não consegui conferir a chave agora ({setup['url']} não respondeu); vou guardá-la assim mesmo.")
+    return ""
+
+
+def ask_key(setup):
+    """Makes sure a model by API has its key: the one already saved (in .env or the environment), or a new one,
+    checked with the provider and saved in .env. Returns False when there is none."""
+    var = setup.get("key")
+    if not var:
+        return True
+    if os.environ.get(var) and (not interactive() or confirm(f"Usar a chave de {setup['name']} que já está salva?")):
+        return True
+    if not interactive():
+        print(f"Falta a chave de {setup['name']}: coloque {var}=sua-chave no arquivo .env, ao lado do "
+              "Alexandria.bat, ou rode o instalador num terminal.")
+        return False
+    if setup.get("site"):
+        print(f"Crie uma chave de {setup['name']} em: {setup['site']}")
+    while True:
+        key = getpass.getpass("Cole a chave aqui (ela não aparece na tela; Enter volta): ").strip()
+        if not key:
+            return False
+        if problem := check_key(setup, key):
+            print(problem)
+            continue
+        save_key(var, key)
+        print("Chave guardada no arquivo .env, ao lado do Alexandria.bat: fica só neste PC.")
+        return True
+
+
+def browse_models(setup, role):
+    """Every model the provider offers for the role, 30 at a time, filtered by part of the name. Returns the one
+    chosen, or None."""
+    try:
+        models = provider_models(setup, role)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"Não consegui listar os modelos de {setup['name']} ({error}).")
+        return None
+    if not models:
+        print(f"{setup['name']} não listou nenhum modelo para isso. Digite o nome, se souber.")
+        return None
+    shown = models
+    while True:
+        results = {str(n): m for n, m in enumerate(shown[:30], 1)}
+        for key, (name, note) in results.items():
+            print(f"  {key:>2}  {name}" + (f" ({note})" if note else ""))
+        if len(shown) > 30:
+            print(f"      … e mais {len(shown) - 30}")
+        choice = ask("Escolha um número, ou digite parte do nome para filtrar (Enter volta): ", "")
+        if not choice:
+            return None
+        if choice in results:
+            return results[choice][0]
+        found = [m for m in models if plain(choice) in plain(m[0])]
+        if found:
+            shown = found
+        else:
+            print("Nenhum modelo com esse nome.")
+
+
+def choose_api_model(setup, role, current=None):
+    """Menu of the models of a provider for the role: the suggestions, the whole list of the provider and any name
+    typed. Returns the model, or None to go back."""
+    options = {str(n): m for n, m in enumerate(PROVIDERS.get(setup["provider"], {}).get(role, []), 1)}
+    keep = current and all(m["model"] != current for m in options.values())
+    default = "m" if keep else next((k for k, m in options.items() if m["model"] == current), "1" if options else "l")
+    while True:
+        for key, m in options.items():
+            print(f"  {key:>2}  {m['model']}" + (f" ({m['note']})" if m["note"] else "")
+                  + " [em uso]" * (m["model"] == current))
+        if keep:
+            print(f"   m  Manter {current} [em uso]")
+        free_first = " (grátis primeiro)" * (setup["provider"] == "openrouter")
+        print(f"   l  Ver todos os modelos de {setup['name']}{free_first}")
+        print("   d  Digitar o nome de outro modelo")
+        choice = ask(f"Escolha [{default}] (v volta): ", default)
+        if choice in options:
+            return options[choice]["model"]
+        if choice == "m" and keep:
+            return current
+        if choice == "l":
+            if model := browse_models(setup, role):
+                return model
+        elif choice == "d":
+            if model := ask("Nome do modelo, como o serviço escreve (Enter volta): ", ""):
+                return model
+        elif choice == "v":
+            return None
+        else:
+            print("Responda um número da lista, l, d ou v.")
+
+
+def custom_setup(role, current):
+    """A server of one's own that speaks the OpenAI API (vLLM, llama.cpp, LocalAI, another service...): the address,
+    the key (if it asks for one) and the model. Returns the role's config, or None to go back."""
+    before = current if current["provider"] == CUSTOM else {}
+    print("Endereço da API, terminando em /v1 na maioria dos servidores (por exemplo http://localhost:8000/v1).")
+    url = ask(f"Endereço [{before['url']}]: " if before else "Endereço (Enter volta): ", before.get("url", ""))
+    if not url:
+        return None
+    if not re.match(r"https?://", url):
+        url = "http://" + url
+    var = CUSTOM_KEYS[role]
+    if os.environ.get(var) and confirm("Usar a chave que já está salva para este modelo?"):
+        key = os.environ[var]
+    else:
+        key = getpass.getpass("Chave da API (não aparece na tela; Enter se o servidor não pede): ").strip()
+        if key:
+            save_key(var, key)
+    setup = role_setup({"modelos": {role: {"provedor": CUSTOM, "url": url, "chave": var if key else None}}}, role)
+    model = choose_api_model(setup, role, before.get("model"))
+    if not model:
+        return None
+    return {"provedor": CUSTOM, "url": url.rstrip("/"), "modelo": model, **({"chave": var} if key else {})}
+
+
+def provider_line(provider, role):
+    if provider == "local":
+        return "No seu PC: grátis e sem internet " + (
+            "(escolha o tamanho a seguir)" if role == "linguagem" else f"({LOCAL_NAMES[role]})")
+    info = PROVIDERS[provider]
+    return f"{info['name']}: {info['description']}"
+
+
+def choose_role(role, config, gpu, requested):
+    """Where one model runs: this PC, a provider or a server of one's own. Returns the role's config and, for the
+    language model on this PC, the model to download (else None)."""
+    current = role_setup(config, role)
+    print(f"\n{ROLES[role][0].upper()}{ROLES[role][1:]}: {ROLE_TASKS[role]}.")
+    providers = ["local"] + [p for p, info in PROVIDERS.items() if role in info]
+    options = {str(n): p for n, p in enumerate(providers, 1)}
+    default = next((k for k, p in options.items() if p == current["provider"]), "o" if current["provider"] == CUSTOM
+                   else "1")
+    while True:
+        for key, p in options.items():
+            print(f"  {key:>2}  {provider_line(p, role)}" + " [em uso]" * (p == current["provider"]))
+        print("   o  Outro servidor compatível com a API da OpenAI: você digita o endereço, a chave e o modelo"
+              + " [em uso]" * (current["provider"] == CUSTOM))
+        choice = ask(f"Escolha [{default}]: ", default)
+        picked = None
+        if choice == "o":
+            picked = custom_setup(role, current)
+        elif options.get(choice) == "local":
+            if role == "linguagem":
+                return {"provedor": "local"}, choose_model(gpu, config.get("modelo"), requested)
+            return {"provedor": "local"}, None
+        elif choice in options:
+            setup = role_setup({"modelos": {role: {"provedor": options[choice]}}}, role)
+            if ask_key(setup):
+                same = current["provider"] == options[choice]
+                if model := choose_api_model(setup, role, current.get("model") if same else None):
+                    picked = {"provedor": options[choice], "modelo": model}
+        else:
+            print(f"Responda um número de 1 a {len(options)}, ou o.")
+        if picked:
+            return picked, None
+
+
+def models_summary(config):
+    """'modelo de linguagem: OpenRouter: google/...' for each model, one per line."""
+    lines = []
+    for role, name in ROLES.items():
+        setup = role_setup(config, role)
+        where = "no seu PC" if setup["local"] else setup["label"]
+        if setup["local"] and role == "linguagem":
+            where += f" ({Path(config.get('modelo', MODELS['4b']['file'])).stem})"
+        elif setup["local"]:
+            where += f" ({LOCAL_NAMES[role]})"
+        lines.append(f"  {name}: {where}")
+    return "\n".join(lines)
+
+
+def current_local_model(config, gpu, requested):
+    """The local language model in use, to check its file; asks when it is unknown."""
+    known = {m["file"]: m for m in (*MODELS.values(), *own_models())}
+    return known.get(config.get("modelo")) or choose_model(gpu, config.get("modelo"), requested)
+
+
+def choose_models(config, gpu, requested=None):
+    """Where the three models run: all on this PC (the default), all at OpenRouter with one key, or each one
+    somewhere. Returns config's new "modelos" and the language model to download for this PC (None when it runs by
+    API)."""
+    models = dict(config.get("modelos") or {})
+    if requested:  # --modelo: the language model on this PC, without asking
+        models["linguagem"] = {"provedor": "local"}
+        return models, MODELS[requested]
+    by_api = [role for role in ROLES if not role_setup(config, role)["local"]]
+    if config.get("modelo") or by_api:
+        print(f"Agora:\n{models_summary(config)}")
+    print("O Alexandria usa três modelos de IA:")
+    for role, name in ROLES.items():
+        print(f"  - o {name}, que {ROLE_TASKS[role]}")
+    print("Cada um pode rodar no seu PC, grátis e sem internet, ou por API, num serviço na internet: não precisa de\n"
+          "placa de vídeo e costuma ser mais rápido, mas precisa de internet e de uma chave do serviço, e os modelos\n"
+          "pagos cobram pelo uso. Por API, a pergunta e os trechos dos seus documentos usados na resposta vão para o\n"
+          "serviço escolhido.")
+    options = {"1": "Tudo no seu PC" + " [recomendado]" * bool(gpu),
+               "2": "Tudo pelo OpenRouter, com uma chave só: tem modelos grátis para os três"
+                    + " [recomendado sem placa de vídeo]" * (not gpu),
+               "3": "Escolher onde roda cada um: no seu PC, OpenRouter, OpenAI, Gemini, Claude, Groq, Ollama, outro "
+                    "servidor..."}
+    if by_api:
+        options["m"] = "Manter como está"
+    default = "m" if by_api else "1"
+    before = {role: role_setup(config, role) for role in ROLES}
+    while True:
+        for key, text in options.items():
+            print(f"  {key:>2}  {text}")
+        choice = ask(f"Escolha [{default}]: ", default)
+        model = None
+        if choice == "m" and by_api:
+            if role_setup(config, "linguagem")["local"]:
+                model = current_local_model(config, gpu, requested)
+            return models, model
+        if choice == "1":
+            models = {}
+            model = choose_model(gpu, config.get("modelo"), requested)
+            break
+        if choice == "2":
+            setup = role_setup({"modelos": {"linguagem": {"provedor": "openrouter"}}}, "linguagem")
+            if not ask_key(setup):
+                continue
+            free = {role: PROVIDERS["openrouter"][role][0]["model"] for role in ROLES}
+            print("Sugestões grátis:\n" + "\n".join(f"  {ROLES[r]}: {m}" for r, m in free.items()))
+            if confirm("Usar essas?"):
+                models = {role: {"provedor": "openrouter", "modelo": m} for role, m in free.items()}
+                break
+            picked = {}
+            for role in ROLES:
+                print(f"\n{ROLES[role][0].upper()}{ROLES[role][1:]}: {ROLE_TASKS[role]}.")
+                same = before[role]["provider"] == "openrouter"
+                picked[role] = choose_api_model(setup, role, before[role].get("model") if same else None)
+            if all(picked.values()):
+                models = {role: {"provedor": "openrouter", "modelo": m} for role, m in picked.items()}
+                break
+            continue
+        if choice == "3":
+            models = {}
+            for role in ROLES:
+                models[role], local = choose_role(role, config, gpu, requested)
+                model = model or local
+            break
+        print("Responda 1, 2, 3 ou m." if by_api else "Responda 1, 2 ou 3.")
+    after = role_setup({"modelos": models}, "busca")
+    if (after["local"], after.get("model")) != (before["busca"]["local"], before["busca"].get("model")) \
+            and (DATA / "indice.sqlite").exists():
+        print("Você trocou o modelo de busca: na próxima vez que abrir, o Alexandria prepara a biblioteca de novo\n"
+              "para ele (lê os trechos do índice, sem abrir os documentos de novo). Por API, isso usa a cota ou os\n"
+              "créditos do serviço: cerca de meio milhão de tokens a cada mil páginas.")
+    return models, model
+
+
+def local_downloads(models, model):
+    """The model files that run on this PC with this choice: the language model, the embedding and the reranking
+    ones."""
+    config = {"modelos": models}
+    return [m for m in (model, EMBEDDINGS if role_setup(config, "busca")["local"] else None,
+                        RERANKER if role_setup(config, "selecao")["local"] else None) if m]
+
+
+def change_models():
+    """/models and the models command of alexandria.py: the installer's model menu, the download of the models
+    that will run on this PC and the new config. Returns True when the choice changed."""
+    config = load_config()
+    gpu = detect_gpu()
+    models, model = choose_models(config, gpu)
+    missing = [m for m in local_downloads(models, model)
+               if not ((RESOURCES / m["file"]).exists() and (RESOURCES / m["file"]).stat().st_size == m["size"])]
+    if missing:
+        total = sum(m["size"] for m in missing)
+        print("Para baixar: " + ", ".join(f"{m['name']} ({readable(m['size'])})" for m in missing))
+        if not show_disk(total):
+            print("Libere espaço no disco ou escolha um modelo menor.")
+            return False
+        if not confirm(f"Baixar {readable(total)} agora?"):
+            return False
+        for item in missing:
+            install_file(item, RESOURCES)
+    changed = models != (config.get("modelos") or {}) or bool(model and model["file"] != config.get("modelo"))
+    if model:
+        config["modelo"] = model["file"]
+    config["modelos"] = models
+    save_config(config)
+    return changed
 
 
 def zim_base(file):
@@ -564,9 +1063,9 @@ def main():
     install_file(OCR, BIN / "tessdata")
     print(f"{OCR['name']}: ok")
 
-    print("\n== Modelo de linguagem")
+    print("\n== Modelos")
     gpu = detect_gpu()
-    model = choose_model(gpu, config.get("modelo"), args.modelo)
+    models, model = choose_models(config, gpu, args.modelo)
     print("\n== Acervo offline (ZIM)")
     print("Um ZIM é a cópia offline de um site, como a Wikipédia. O Alexandria pesquisa nos ZIMs junto com os seus\n"
           "documentos. " + ("Os que você já tem continuam; escolha outro se quiser." if downloaded_zims() else
@@ -574,7 +1073,7 @@ def main():
     new_zim = choose_zim()
 
     print("\n== Downloads")
-    pending = [m for m in (model, EMBEDDINGS, RERANKER, new_zim)
+    pending = [m for m in (*local_downloads(models, model), new_zim)
                if m and not ((RESOURCES / m["file"]).exists() and (RESOURCES / m["file"]).stat().st_size == m["size"])]
     total = sum(m["size"] for m in pending)
     fits = show_disk(total)
@@ -589,17 +1088,19 @@ def main():
     else:
         print("Modelos e ZIM: já baixados.")
 
-    config.update(modelo=model["file"], gpu=gpu is not None)
+    if model:
+        config["modelo"] = model["file"]
+    config.update(modelos=models, gpu=gpu is not None)
     config.setdefault("contexto_busca", 4096)  # manual setting, see the README
     save_config(config)
     (ROOT / "biblioteca").mkdir(exist_ok=True)
     zims = list(downloaded_zims().values())
-    print(f"\nPronto. Modelo: {model['name']}. Acervos offline (ZIM): {', '.join(zims) or 'nenhum'}.")
+    print(f"\nPronto. Modelos:\n{models_summary(config)}\nAcervos offline (ZIM): {', '.join(zims) or 'nenhum'}.")
     print("Para abrir o Alexandria, dê dois cliques em Alexandria.bat (ou rode: python alexandria.py).\n"
           "Coloque seus documentos (PDF, EPUB, DOCX, TXT, Markdown, HTML) na pasta biblioteca, ou arraste-os para o\n"
           "Alexandria.bat: os novos entram na busca sozinhos quando o Alexandria abre.")
-    print("Para trocar de modelo, rode o instalador de novo. Para baixar mais acervos offline, use /download dentro\n"
-          "do Alexandria.")
+    print("Para trocar de modelo, use /models dentro do Alexandria (ou rode o instalador de novo). Para baixar mais\n"
+          "acervos offline, use /download.")
 
 
 def load_config():

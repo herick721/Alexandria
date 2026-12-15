@@ -29,6 +29,8 @@ Alexandria has two sides that share the same collection: an **assistant** that s
 - [x] Without a GPU, use the CPU (not yet tested on a machine without a GPU)
 - [x] `Alexandria.bat`: double-click to install the first time and to open Alexandria afterwards
 - [x] Show the disk space the downloads take before downloading
+- [x] Models by API, as an option: each of the three models (language, embeddings, reranker) runs on the PC or at a provider: OpenRouter (free models for all three, one key), OpenAI, Gemini, Claude, Groq, DeepSeek, Mistral, Jina, Cohere, Ollama, LM Studio or any OpenAI-compatible server (address, key and model typed in). `/models` suggests popular models and lists the provider's whole catalog; keys in `.env`; a new embedding model recomputes only the vectors, from the index, resuming if interrupted
+- [x] Thresholds measured for the free OpenRouter models (`eval --verbose`): 17 of 17 retrieved; with the answers (`eval --full`), 16 of 17. Other models by API still have none: the reranker alone filters
 
 ## 2. A growing library
 
@@ -69,4 +71,4 @@ Alexandria has two sides that share the same collection: an **assistant** that s
 
 ## Out of scope, to stay lightweight
 
-Docker (which rules out saving whole sites with zimit), vector databases, agent frameworks, Electron and cloud services.
+Docker (which rules out saving whole sites with zimit), vector databases, agent frameworks and Electron. Cloud services only as an option: everything keeps working offline on the PC.
