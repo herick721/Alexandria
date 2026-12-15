@@ -36,11 +36,13 @@ python alexandria.py zim "termo"          # busca no ZIM: título + trecho
 
 Os comandos e a ajuda estão em inglês, e cada comando também aceita o nome em português: `iniciar`, `importar`, `perguntar`, `buscar`, `avaliar` e `medir`, além de `--limite`, `--completo` e as outras opções antigas. `python alexandria.py -h` lista os comandos, e `python alexandria.py ask -h` explica as opções de um deles.
 
-A busca junta palavras-chave e embeddings; depois um modelo de reranking lê os 8 melhores candidatos e só os 4 que ele aprovar vão para o modelo de linguagem. Perguntas como "lei 15" ou "capítulo IV" também buscam a frase exata, que só passa na frente no livro de que a pergunta trata.
+A busca junta palavras-chave e embeddings; depois um modelo de reranking lê os 8 melhores candidatos e só os 4 que ele aprovar vão para o modelo de linguagem. O índice guarda só os primeiros 512 dos 1024 números de cada vetor (o modelo foi treinado para isso), em 8 bits: 512 bytes por trecho em vez de 4 KB, e os vetores ficam na memória entre uma pergunta e outra. Um índice feito por uma versão anterior é convertido na primeira vez que abre, sem importar de novo. Perguntas como "lei 15" ou "capítulo IV" também buscam a frase exata, que só passa na frente no livro de que a pergunta trata.
 
 Cada trecho guarda o capítulo ou a seção de onde veio: dos marcadores do PDF, do sumário do EPUB ou dos títulos nos outros formatos. Introdução, prefácio, notas, sumário, índice e bibliografia pesam menos: entra no máximo 1 trecho deles por resposta, e o modelo é avisado de que esse texto pode ser do tradutor ou do editor, não do autor.
 
-As respostas citam as fontes por número, como `[2]`, e terminam com a lista "Fontes", que traz `[2] arquivo.pdf, capítulo, p. N`, `livro.epub, capítulo` ou o artigo do ZIM. Trechos da mesma página ou do mesmo artigo contam como uma fonte só.
+As respostas citam as fontes por número, como `[2]`, e terminam com a lista "Fontes", que traz `[2] O Príncipe (Niccolò Machiavelli), capítulo, p. 97`, `livro.epub, capítulo` ou o artigo do ZIM; em cinza vêm o nome do arquivo e a página do PDF, quando a citação não os mostra. Trechos da mesma página ou do mesmo artigo contam como uma fonte só.
+
+O título e o autor vêm das propriedades do próprio documento (PDF, EPUB, Word ou HTML); valores que não dizem nada, como "Microsoft Word - doc1", um nome de usuário ou o site de onde o arquivo veio, são ignorados, e a citação usa o nome do arquivo. A página impressa de um PDF vem da numeração de páginas dele ou, se ele não tiver, dos números no cabeçalho e no rodapé, que só valem quando as páginas vizinhas concordam; senão, a citação usa a página do PDF.
 
 No modo interativo, `/help` lista os comandos, `/source N` mostra o texto da fonte N da última resposta, `/search` lista os trechos mais próximos e `/exit` encerra. `/library` numera seus documentos e o ZIM; `/off 2` tira o item 2 das respostas e `/on 2` traz de volta (também valem um intervalo como `1-3`, uma pasta ou parte do nome, e `/on all` liga tudo). A escolha fica salva para a próxima vez. `/ajuda`, `/trecho`, `/busca`, `/biblioteca`, `/desligar`, `/ligar` e `/sair` também funcionam.
 
@@ -60,11 +62,12 @@ python alexandria.py eval                 # mede a busca com avaliacao.json (--f
 python alexandria.py bench                # mede tokens/s (--ngl 0 usa só a CPU)
 ```
 
-`avaliacao.json` lista perguntas e onde a resposta está: `"arquivo.pdf:página"`, `"livro.epub:palavra do título do capítulo"` para arquivos sem páginas, `"zim:palavra do título"` ou `[]` quando a resposta certa é "não achei".
+`avaliacao.json` lista perguntas e onde a resposta está: `"arquivo.pdf:página"` (a página do PDF, não a impressa), `"livro.epub:palavra do título do capítulo"` para arquivos sem páginas, `"zim:palavra do título"` ou `[]` quando a resposta certa é "não achei".
 
 ## Limitações
 
-- A página citada é a do arquivo PDF, que pode diferir da impressa no livro. EPUB e os outros formatos não têm páginas fixas, então são citados pelo capítulo ou seção.
+- A página impressa é uma estimativa: um PDF sem numeração própria nem números de página no texto (um livro escaneado que o OCR leu mal, duas páginas do livro por página do PDF) é citado pela página do PDF. EPUB e os outros formatos não têm páginas fixas, então são citados pelo capítulo ou seção.
+- O título e o autor dependem das propriedades do documento: um arquivo sem elas é citado pelo nome, e um valor errado nelas aparece na citação.
 - Um PDF sem marcadores não tem capítulos nas citações, e a introdução dele conta como texto normal.
 - EPUBs protegidos por DRM não podem ser lidos.
 - O modelo pode errar ao resumir: confira a fonte citada.

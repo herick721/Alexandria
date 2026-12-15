@@ -48,6 +48,8 @@ OLD_LIBRARY = RESOURCES / "pdfs"  # where the documents lived before biblioteca;
 # Formats the import reads. PDF goes through PyMuPDF; the others through the standard library and bs4.
 FORMATS = {".pdf", ".epub", ".docx", ".txt", ".md", ".markdown", ".html", ".htm"}
 FORMAT_NAMES = "PDF, EPUB, DOCX, TXT, Markdown, HTML"
+# What reading a damaged or protected document raises.
+READ_ERRORS = (RuntimeError, ValueError, OSError, KeyError, zipfile.BadZipFile, ET.ParseError)
 DB = ROOT / "dados" / "indice.sqlite"
 HISTORY = ROOT / "dados" / "historico.txt"
 ANSWERS_LOG = LOGS / "respostas.log"
@@ -108,8 +110,30 @@ MAX_COMMENTARY = 1
 # Section titles of that kind of material, compared in lowercase and without accents.
 COMMENTARY_TITLE = re.compile(r"\b(introdu\w*|prefac\w*|apresentac\w*|notas?|notes?|posfac\w*|foreword|afterword|"
                               r"comentarios?|glossar\w*|sumario|indice|contents|bibliograf\w*|referencias|references)\b")
-SECTION_CHARS = 80  # longest section title kept
-INDEX_VERSION = 1  # 1: columns secao (chapter or section) and comentario
+SECTION_CHARS = 80  # longest section or book title kept
+AUTHOR_CHARS = 60  # longest author name kept; a longer list keeps the first name and "e outros"
+# Authors in document properties that are really the computer's user, a program or the site the file came from.
+NOT_AUTHOR = re.compile(r"\b(users?|usuari[oa]s?|admin\w*|owner|propriet\w*|autor|author|unknown|desconhecido|"
+                        r"microsoft|windows|adobe|calibre|word|pdf\w*|e-?books?|livros?|baixe|downloads?|"
+                        r"digitaliza\w*|scan\w*|www|https?|com|br|org|net)\b")
+# Titles in document properties that say nothing about the book.
+NOT_TITLE = re.compile(r"(untitled|sem titulo|documento?|document|apresentacao|apresentacao do powerpoint|"
+                       r"powerpoint presentation|slide|titulo|title|livro|book|e-?book|pdf|arquivo|file|capa|cover)"
+                       r"\s*\d*")
+# Printed page numbers read from the text of a PDF (printed_pages()): a number counts when at least PAGE_VOTES of the
+# PAGE_NEIGHBORS pages before and after it have one at the same distance from their PDF page.
+PAGE_NEIGHBORS = 5
+PAGE_VOTES = 3
+EMBEDDING_DIMS = 1024  # numbers in each vector of the embedding model
+# Chunks of the documents keep only the first VECTOR_DIMS numbers of their vector (the embedding model is trained so
+# that a beginning of the vector still works), in 8 bits: 512 bytes per chunk instead of 4 KB, so a large library
+# fits in memory. On the author's library the cosines rose 0.016 on average and 97% of the 10 closest chunks stayed
+# among the 50 candidates; with 256 numbers only 88% did, and unanswerable questions got past MIN_COS.
+VECTOR_DIMS = 512
+VECTOR_BLOCK = 65536  # rows converted to float at a time when comparing, so the matrix is never copied whole
+# 1: columns secao (chapter or section) and comentario. 2: titulo and autor of each document, pagina_impressa
+# (page number printed in the book) and vectors of VECTOR_DIMS numbers in 8 bits.
+INDEX_VERSION = 2
 LOOP_LINES = 6  # identical consecutive lines that count as the model looping
 LIMIT = 4  # chunks sent to the model: with the reranker, the best 4 are enough and the prompt stays small
 QUERY_INSTRUCTION = "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
@@ -341,6 +365,19 @@ def embeddings(texts):
     return m / np.linalg.norm(m, axis=1, keepdims=True)
 
 
+def short_vector(v):
+    """The first VECTOR_DIMS numbers of a vector, with length 1 again."""
+    v = np.asarray(v, dtype=np.float32)[:VECTOR_DIMS]
+    return v / np.linalg.norm(v)
+
+
+def pack_vector(v):
+    """A chunk's vector as the index keeps it: short_vector() in 8 bits. Each vector has its own scale (its largest
+    number becomes 127), which the cosine ignores."""
+    v = short_vector(v)
+    return np.round(v * (127 / np.abs(v).max())).astype(np.int8).tobytes()
+
+
 def rerank(question, texts):
     """Relevance score of each text for the question, from the reranking model (it reads both together)."""
     r = http_json(f"{URL_RERANK}/v1/rerank", {"query": question, "documents": texts})
@@ -419,34 +456,92 @@ def move_old_library():
 
 
 def open_index():
-    """Opens the document index, creating it if needed. The 'arquivos' table records the size and date of each
-    imported document; an index made before it adopts the documents it already holds, so they are not read again.
-    An index made before the sections existed gets their columns, and its PDFs with bookmarks will be read again."""
+    """Opens the document index, creating it if needed. The 'arquivos' table records the size, date, title and author
+    of each imported document; an index made before it adopts the documents it already holds, so they are not read
+    again. An index made by an older version is brought up to date by upgrade_index()."""
     DB.parent.mkdir(exist_ok=True)
     con = sqlite3.connect(DB)
     with con:
+        new = not con.execute("SELECT 1 FROM sqlite_master WHERE name = 'trechos'").fetchone()
         # Table and column names stay in Portuguese so existing indexes keep working.
         con.execute("CREATE TABLE IF NOT EXISTS trechos(id INTEGER PRIMARY KEY, arquivo TEXT, pagina INT, texto TEXT, "
-                    "emb BLOB, secao TEXT, comentario INT DEFAULT 0)")
+                    "emb BLOB, secao TEXT, comentario INT DEFAULT 0, pagina_impressa TEXT)")
         con.execute("CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(texto, "
                     "tokenize='unicode61 remove_diacritics 2')")
         if not con.execute("SELECT 1 FROM sqlite_master WHERE name = 'arquivos'").fetchone():
-            con.execute("CREATE TABLE arquivos(arquivo TEXT PRIMARY KEY, tamanho INT, modificado REAL)")
+            con.execute("CREATE TABLE arquivos(arquivo TEXT PRIMARY KEY, tamanho INT, modificado REAL, titulo TEXT, "
+                        "autor TEXT)")
             files = library_files()
             for (name,) in con.execute("SELECT DISTINCT arquivo FROM trechos").fetchall():
                 if name in files:
                     stat = files[name].stat()
-                    con.execute("INSERT INTO arquivos VALUES (?, ?, ?)", (name, stat.st_size, stat.st_mtime))
-        if con.execute("PRAGMA user_version").fetchone()[0] < INDEX_VERSION:
-            if "secao" not in {row[1] for row in con.execute("PRAGMA table_info(trechos)")}:
-                con.execute("ALTER TABLE trechos ADD COLUMN secao TEXT")
-                con.execute("ALTER TABLE trechos ADD COLUMN comentario INT DEFAULT 0")
-                files = library_files()
-                for (name,) in con.execute("SELECT arquivo FROM arquivos").fetchall():
-                    if name in files and has_bookmarks(files[name]):
-                        con.execute("DELETE FROM arquivos WHERE arquivo = ?", (name,))  # counts as changed
+                    con.execute("INSERT INTO arquivos(arquivo, tamanho, modificado) VALUES (?, ?, ?)",
+                                (name, stat.st_size, stat.st_mtime))
+        if new:
             con.execute(f"PRAGMA user_version = {INDEX_VERSION}")
+    if con.execute("PRAGMA user_version").fetchone()[0] < INDEX_VERSION:
+        upgrade_index(con)
     return con
+
+
+def add_columns(con, table, columns):
+    """Adds the (name, type) columns that a table made by an older version lacks. Returns whether it added any."""
+    have = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+    missing = [(name, kind) for name, kind in columns if name not in have]
+    for name, kind in missing:
+        con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+    return bool(missing)
+
+
+def megabytes(n):
+    return f"{n / 1e6:.0f} MB" if n >= 1e6 else f"{n / 1e6:.1f} MB"
+
+
+def upgrade_index(con):
+    """Brings an index made by an older version up to date, without the embedding server and without OCR:
+    1. Sections (version 1): PDFs with bookmarks count as changed, so the next import reads their chapters.
+    2. Version 2: the title and author of each document and the printed page numbers of the PDFs are read again
+       from the files (only their properties and plain text), and the saved vectors are converted to 8 bits and
+       VECTOR_DIMS numbers, the same as an import gives. An interrupted upgrade starts again where it stopped."""
+    version = con.execute("PRAGMA user_version").fetchone()[0]
+    files = library_files()
+    with con:
+        if add_columns(con, "trechos", [("secao", "TEXT"), ("comentario", "INT DEFAULT 0")]):
+            for (name,) in con.execute("SELECT arquivo FROM arquivos").fetchall():
+                if name in files and has_bookmarks(files[name]):
+                    con.execute("DELETE FROM arquivos WHERE arquivo = ?", (name,))  # counts as changed
+        add_columns(con, "trechos", [("pagina_impressa", "TEXT")])
+        add_columns(con, "arquivos", [("titulo", "TEXT"), ("autor", "TEXT")])
+    if version < 2:
+        before = DB.stat().st_size
+        pymupdf.TOOLS.mupdf_display_errors(False)
+        with console.status("Atualizando o índice para esta versão do Alexandria…") as status:
+            names = [n for (n,) in con.execute("SELECT arquivo FROM arquivos").fetchall() if n in files]
+            for k, name in enumerate(names, 1):
+                status.update(Text(f"Atualizando o índice para esta versão do Alexandria: documento {k} de "
+                                   f"{len(names)}"))
+                title, author, printed = None, None, {}
+                with contextlib.suppress(*READ_ERRORS):
+                    title, author = document_details(files[name])
+                    if files[name].suffix.lower() == ".pdf":
+                        with pymupdf.open(files[name]) as doc:
+                            if not doc.needs_pass:
+                                printed = printed_pages(doc, {n: page.get_text() for n, page in enumerate(doc, 1)})
+                with con:
+                    con.execute("UPDATE arquivos SET titulo = ?, autor = ? WHERE arquivo = ?", (title, author, name))
+                    con.executemany("UPDATE trechos SET pagina_impressa = ? WHERE arquivo = ? AND pagina = ?",
+                                    [(p, name, n) for n, p in printed.items()])
+            while rows := con.execute("SELECT id, emb FROM trechos WHERE length(emb) = ? LIMIT 5000",
+                                      (4 * EMBEDDING_DIMS,)).fetchall():
+                with con:
+                    con.executemany("UPDATE trechos SET emb = ? WHERE id = ?",
+                                    [(pack_vector(np.frombuffer(emb, dtype=np.float32)), i) for i, emb in rows])
+            con.execute(f"PRAGMA user_version = {INDEX_VERSION}")
+            status.update("Liberando o espaço que os vetores antigos ocupavam…")
+            con.execute("VACUUM")
+        console.print(f"Índice atualizado para esta versão do Alexandria ({megabytes(before)} → "
+                      f"{megabytes(DB.stat().st_size)}).", style="dim")
+    con.execute(f"PRAGMA user_version = {INDEX_VERSION}")
 
 
 def has_bookmarks(path):
@@ -511,14 +606,44 @@ def section_at(sections, page):
     return title
 
 
+def printed_pages(doc, texts):
+    """Page number printed in the book for each page of a PDF, as {PDF page: '97'}; pages without one are left out.
+    The PDF's own page labels come first, since PDF readers show them too. Otherwise the number is read from the
+    first and last lines of each page (texts: {PDF page: its text}). A number only counts when nearby pages have
+    one at the same distance from their PDF page, so years, notes and chapter numbers don't; a page without a number
+    (a chapter opening) takes the distance of the pages around it when they agree."""
+    if doc.get_page_labels():
+        labels = {n: page.get_label() for n, page in enumerate(doc, 1)}
+        return {n: label for n, label in labels.items() if label and len(label) <= 12}
+    found = {}  # PDF page: distances to the numbers in its first and last lines
+    for n, text in texts.items():
+        lines = [re.sub(r"^[\W_]+|[\W_]+$", "", line) for line in text.splitlines()]  # "- 46 -" becomes "46"
+        lines = [line for line in lines if line]
+        found[n] = {int(m.group(1) or m.group(2)) - n for line in lines[:3] + lines[-3:]
+                    if (m := re.fullmatch(r"(\d{1,4})(?:\s.*)?|.*\s(\d{1,4})", line))}
+    distance = {}
+    for n, mine in found.items():
+        near = [found.get(m, ()) for m in range(n - PAGE_NEIGHBORS, n + PAGE_NEIGHBORS + 1) if m != n]
+        votes = {d: sum(d in s for s in near) for d in mine}
+        best = max(votes, key=votes.get, default=None)
+        if best is not None and votes[best] >= PAGE_VOTES:
+            distance[n] = best
+    known = sorted(distance)
+    for a, b in zip(known, known[1:]):
+        if b - a <= PAGE_NEIGHBORS and distance[a] == distance[b]:
+            distance.update(dict.fromkeys(range(a + 1, b), distance[a]))
+    return {n: str(n + d) for n, d in distance.items() if n + d >= 1}
+
+
 def read_pdf(path, name):
-    """Readable pages of a PDF as (page, section, text); pages without usable text go through OCR. Shows the page
-    being read, since OCR can take minutes on a large scanned book."""
-    parts, count, via_ocr = [], {"ok": 0, "vazia": 0, "ilegivel": 0}, 0
+    """Readable pages of a PDF as (page, section, text), and the page numbers printed in the book
+    (printed_pages()). Pages without usable text go through OCR. Shows the page being read, since OCR can take
+    minutes on a large scanned book."""
+    parts, texts, count, via_ocr = [], {}, {"ok": 0, "vazia": 0, "ilegivel": 0}, 0
     with pymupdf.open(path) as doc, console.status(f"Lendo {name}…") as status:
         if doc.needs_pass:
             console.print(Text(f"  {name}: protegido por senha; não dá para ler", style="yellow"))
-            return []
+            return [], {}
         pages, sections = doc.page_count, toc_sections(doc)
         for n, page in enumerate(doc, 1):
             status.update(Text(f"Lendo {name}: página {n} de {pages}" + (f" ({via_ocr} por OCR)" if via_ocr else "")))
@@ -530,14 +655,88 @@ def read_pdf(path, name):
                 kind = classify_page(text)
                 via_ocr += kind == "ok"
             count[kind] += 1
+            texts[n] = text
             if kind == "ok":
                 parts.append((n, section_at(sections, n), text))
+        printed = printed_pages(doc, texts)
     notes = [f"{via_ocr} lidas por OCR" * bool(via_ocr), f"{count['vazia']} em branco" * bool(count["vazia"]),
              f"{count['ilegivel']} sem texto legível" * bool(count["ilegivel"]),
              f"{sections_count(t for _, t in sections)} pelos marcadores" * bool(sections)]
     detail = ", ".join(n for n in notes if n)
     console.print(Text(f"  {name}: {plural(pages, 'página')}" + (f" ({detail})" if detail else "")))
-    return parts
+    return parts, printed
+
+
+def plain(text):
+    """Lowercase, without accents and with single spaces, to compare names."""
+    return strip_accents(" ".join(text.lower().split()))
+
+
+def clean_title(title):
+    """A title from document properties, or None when it says nothing: 'Microsoft Word - livro.doc' becomes
+    'livro'; 'Untitled', 'Documento1' and file names like 'livro_final' are dropped."""
+    title = " ".join((title or "").split())
+    title = re.sub(r"^microsoft\s+\w+\s+-\s+", "", title, flags=re.I)
+    title = re.sub(r"\.(docx?|pdf|rtf|odt|txt|epub|html?|indd|p65|qxd|pub)$", "", title, flags=re.I)
+    if (len(re.findall(r"[^\W\d_]", title)) < 3 or NOT_TITLE.fullmatch(plain(title))
+            or (" " not in title and re.search(r"[_.]", title)) or re.match(r"[a-z]:\\|[/\\]", title, flags=re.I)):
+        return None
+    return section_title(title)
+
+
+def clean_author(author):
+    """An author from document properties, or None when it is a user name, a program or a site ('Usuario',
+    'Microsoft Office', 'Baixe Livros'). A long list keeps the first name."""
+    author = " ".join((author or "").split())
+    if len(re.findall(r"[^\W\d_]", author)) < 3 or "@" in author or NOT_AUTHOR.search(plain(author)):
+        return None
+    if len(author) > AUTHOR_CHARS:
+        author = re.split(r"\s*(?:;|&|,|\be\b|\band\b)\s*", author)[0] + " e outros"
+    return author
+
+
+def epub_package(z):
+    """Path and parsed content of an EPUB's package file (the .opf: metadata, files and reading order)."""
+    rootfile = ET.fromstring(z.read("META-INF/container.xml")).find(".//{*}rootfile")
+    if rootfile is None or not rootfile.get("full-path"):
+        raise ValueError("no package file")
+    return rootfile.get("full-path"), ET.fromstring(z.read(rootfile.get("full-path")))
+
+
+def document_details(path):
+    """Title and author of a document, from its own properties: the PDF's, the EPUB package, the Word document's or
+    the HTML head. None for what is missing or clearly not a title or an author. A title that ends or starts with
+    the author ('O Príncipe - Niccolò Machiavelli') loses that part."""
+    kind, title, author = path.suffix.lower(), None, None
+    if kind == ".pdf":
+        with pymupdf.open(path) as doc:
+            title, author = doc.metadata.get("title"), doc.metadata.get("author")
+    elif kind in (".epub", ".docx"):
+        with zipfile.ZipFile(path) as z:
+            if kind == ".epub":
+                meta = epub_package(z)[1].find("{*}metadata")
+            else:
+                meta = ET.fromstring(z.read("docProps/core.xml")) if "docProps/core.xml" in z.namelist() else None
+        if meta is not None:
+            # EPUB creators can be translators or illustrators: their role is an attribute (EPUB 2) or a <meta>.
+            roles = {m.get("refines", "").lstrip("#"): (m.text or "").strip() for m in meta.iterfind("{*}meta")
+                     if m.get("property") == "role"}
+            names = [" ".join(e.text.split()) for e in meta.iterfind("{*}creator") if (e.text or "").strip()
+                     and (e.get("{http://www.idpf.org/2007/opf}role") or roles.get(e.get("id"), "aut")) == "aut"]
+            title = meta.findtext("{*}title")
+            author = " e ".join(names) if len(names) <= 2 else f"{names[0]} e outros"
+    elif kind in (".html", ".htm"):
+        page = BeautifulSoup(path.read_bytes(), "html.parser")
+        meta = page.find("meta", attrs={"name": re.compile(r"^author$", re.I)})
+        title, author = page.title.get_text(" ") if page.title else None, meta.get("content") if meta else None
+    title, author = clean_title(title), clean_author(author)
+    if title and author:
+        m = re.fullmatch(r"(.+?)\s+[-–—|:]\s+(.+)", title)
+        if m and plain(m.group(2)) == plain(author):
+            title = m.group(1)
+        elif m and plain(m.group(1)) == plain(author):
+            title = m.group(2)
+    return title, author
 
 
 def sections_count(titles):
@@ -551,12 +750,8 @@ def read_epub(path):
     its title in the table of contents (EPUB 3 nav or EPUB 2 NCX) names the text before the first heading. EPUB
     pages depend on the screen, so citations name the chapter instead."""
     with zipfile.ZipFile(path) as z:
-        rootfile = ET.fromstring(z.read("META-INF/container.xml")).find(".//{*}rootfile")
-        if rootfile is None or not rootfile.get("full-path"):
-            raise ValueError("no package file")
-        root = rootfile.get("full-path")
-        package = ET.fromstring(z.read(root))
-        items = {item.get("id"): item for item in package.iterfind(".//{*}item")}
+        root, package = epub_package(z)
+        items ={item.get("id"): item for item in package.iterfind(".//{*}item")}
 
         def resolve(link, start):
             """Path inside the ZIP of a link written in the file at start, without the #fragment."""
@@ -674,7 +869,8 @@ def decode(data):
 
 def read_document(path, name):
     """Text of a document as (page, section, text): one part per page of a PDF, one per section in the other
-    formats, which have no fixed pages. Shows what was read."""
+    formats, which have no fixed pages. Also returns the page numbers printed in a PDF ({PDF page: number}). Shows
+    what was read."""
     kind = path.suffix.lower()
     if kind == ".pdf":
         return read_pdf(path, name)
@@ -691,7 +887,7 @@ def read_document(path, name):
             parts = [(None, None, decode(path.read_bytes()))]
     titles = [section for _, section, _ in parts]
     console.print(Text(f"  {name}: " + (sections_count(titles) if any(titles) else "sem divisão em seções")))
-    return parts
+    return parts, {}
 
 
 def plural(n, word):
@@ -720,12 +916,17 @@ def import_library(rebuild=False):
         for name, path in changed.items():
             stat = path.stat()
             try:
-                parts = read_document(path, name)
+                parts, printed = read_document(path, name)
             # Damaged file: the others go on; it is retried only if it changes.
-            except (RuntimeError, ValueError, OSError, KeyError, zipfile.BadZipFile, ET.ParseError):
+            except READ_ERRORS:
                 console.print(Text(f"  {name}: não consegui ler; o arquivo parece danificado ou protegido",
                                    style="yellow"))
-                parts = []
+                parts, printed = [], {}
+            title = author = None  # cited by the file name
+            with contextlib.suppress(*READ_ERRORS):
+                title, author = document_details(path)
+            if title and parts:
+                console.print(Text(f"    citado como: {book_name({'title': title, 'author': author})}", style="dim"))
             # (page, section, is commentary, text)
             chunks = [(page, section, is_commentary(section), c)
                       for page, section, text in parts for c in split_chunks(text)]
@@ -738,11 +939,12 @@ def import_library(rebuild=False):
             with con:
                 forget_file(con, name)
                 for (page, section, commentary, text), v in zip(chunks, np.vstack(vectors) if vectors else []):
-                    row = con.execute("INSERT INTO trechos(arquivo, pagina, texto, emb, secao, comentario) "
-                                      "VALUES (?, ?, ?, ?, ?, ?)",
-                                      (name, page, text, v.tobytes(), section, int(commentary)))
+                    row = con.execute("INSERT INTO trechos(arquivo, pagina, texto, emb, secao, comentario, "
+                                      "pagina_impressa) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                      (name, page, text, pack_vector(v), section, int(commentary), printed.get(page)))
                     con.execute("INSERT INTO fts(rowid, texto) VALUES (?, ?)", (row.lastrowid, text))
-                con.execute("INSERT INTO arquivos VALUES (?, ?, ?)", (name, stat.st_size, stat.st_mtime))
+                con.execute("INSERT INTO arquivos(arquivo, tamanho, modificado, titulo, autor) VALUES (?, ?, ?, ?, ?)",
+                            (name, stat.st_size, stat.st_mtime, title, author))
     return len(changed)
 
 
@@ -958,20 +1160,22 @@ def search_docs(question, q, limit):
     returns nothing: warn_library() already told the user."""
     if not DB.exists():
         return [], 0.0
-    con = open_index()  # adds the section columns to an index made before them
+    con = open_index()  # brings an index of an older version up to date
     off = sorted(OFF)  # turned off with /off
     marks = ",".join("?" * len(off))
     skip = f"rowid NOT IN (SELECT id FROM trechos WHERE arquivo IN ({marks}))"
-    rows = con.execute(f"SELECT id, emb FROM trechos WHERE arquivo NOT IN ({marks}) ORDER BY id", off).fetchall()
-    if not rows:
+    vectors = doc_vectors(con)
+    on = ~np.isin(vectors["file_of"], [vectors["files"][f] for f in off if f in vectors["files"]])
+    if not on.any():
         con.close()
         return [], 0.0
-    ids = np.array([r[0] for r in rows])
-    matrix = np.vstack([np.frombuffer(r[1], dtype=np.float32) for r in rows])
-    cos = matrix @ q
-    cos_by_id = dict(zip(ids.tolist(), cos.tolist()))
+    cos = doc_cosines(vectors, short_vector(q))
+    cos[~on] = -np.inf
+    ids = vectors["ids"]
+    best = np.argpartition(-cos, min(CANDIDATES, len(cos)) - 1)[:CANDIDATES]
+    best = best[on[best]]
     points = {}
-    for pos, i in enumerate(np.argsort(-cos)[:CANDIDATES]):
+    for pos, i in enumerate(best[np.argsort(-cos[best])]):
         points[int(ids[i])] = 1 / (RRF_K + pos + 1)
 
     terms = keywords(question)
@@ -993,18 +1197,51 @@ def search_docs(question, q, limit):
 
     result, commentary = [], 0
     for i in sorted(points, key=points.get, reverse=True):
-        file, page, text, section, comment = con.execute(
-            "SELECT arquivo, pagina, texto, secao, comentario FROM trechos WHERE id=?", (i,)).fetchone()
+        file, page, printed, text, section, comment, title, author = con.execute(
+            "SELECT t.arquivo, pagina, pagina_impressa, texto, secao, comentario, titulo, autor "
+            "FROM trechos t LEFT JOIN arquivos a ON a.arquivo = t.arquivo WHERE id = ?", (i,)).fetchone()
         if comment:
             if commentary == MAX_COMMENTARY:
                 continue
             commentary += 1
-        result.append({"source": "doc", "file": file, "page": page, "section": section, "commentary": bool(comment),
-                       "text": text, "cos": cos_by_id[i], "exact": i in exact})
+        result.append({"source": "doc", "file": file, "page": page, "printed": printed, "title": title,
+                       "author": author, "section": section, "commentary": bool(comment), "text": text,
+                       "cos": float(cos[np.searchsorted(ids, i)]), "exact": i in exact})
         if len(result) == limit:
             break
     con.close()
     return result, float(cos.max())
+
+
+VECTORS = {}  # the chunks' vectors, kept in memory between questions by doc_vectors()
+
+
+def doc_vectors(con):
+    """Every chunk's vector, read from the index once and again only when the index changes (an import, here or in
+    another window): {"ids", "files": {file: number}, "file_of": number of each chunk's file, "matrix": 8-bit
+    vectors, "inverse": 1 / length of each vector}, in id order."""
+    stamp = DB.stat().st_mtime_ns, DB.stat().st_size
+    if VECTORS.get("stamp") == stamp:
+        return VECTORS
+    query = "FROM trechos WHERE length(emb) = ?"
+    n = con.execute(f"SELECT count(*) {query}", (VECTOR_DIMS,)).fetchone()[0]
+    ids, file_of = np.empty(n, dtype=np.int64), np.empty(n, dtype=np.int32)
+    matrix, inverse, files = np.empty((n, VECTOR_DIMS), dtype=np.int8), np.empty(n, dtype=np.float32), {}
+    for k, (i, file, emb) in enumerate(con.execute(f"SELECT id, arquivo, emb {query} ORDER BY id", (VECTOR_DIMS,))):
+        ids[k], file_of[k], matrix[k] = i, files.setdefault(file, len(files)), np.frombuffer(emb, dtype=np.int8)
+    for start in range(0, n, VECTOR_BLOCK):
+        inverse[start:start + VECTOR_BLOCK] = 1 / np.linalg.norm(
+            matrix[start:start + VECTOR_BLOCK].astype(np.float32), axis=1)
+    VECTORS.update(stamp=stamp, ids=ids, files=files, file_of=file_of, matrix=matrix, inverse=inverse)
+    return VECTORS
+
+
+def doc_cosines(vectors, q):
+    """Cosine of the question's short vector with every chunk, a block at a time."""
+    matrix, cos = vectors["matrix"], np.empty(len(vectors["ids"]), dtype=np.float32)
+    for start in range(0, len(cos), VECTOR_BLOCK):
+        cos[start:start + VECTOR_BLOCK] = matrix[start:start + VECTOR_BLOCK].astype(np.float32) @ q
+    return cos * vectors["inverse"]
 
 
 def search_kiwix(pattern, limit):
@@ -1106,13 +1343,36 @@ def retrieve(question, limit):
     return {"chunks": chunks, "docs": docs, "zim": zim, "cos_docs": cos_docs, "cos_zim": cos_zim}
 
 
+def book_name(c):
+    """'O Príncipe (Niccolò Machiavelli)', from the document's properties; the file name when it has no title."""
+    if not c.get("title"):
+        return c["file"]
+    return f"{c['title']} ({c['author']})" if c.get("author") else c["title"]
+
+
 def label(c):
-    """'livro.pdf, cap. 3, p. 12', 'livro.epub, Capítulo 3' or the ZIM article; chunks with the same label are
-    one source."""
+    """How a source is cited: 'O Príncipe (Niccolò Machiavelli), Capítulo XVII, p. 97', 'livro.epub, Capítulo 3'
+    or the ZIM article. The page is the one printed in the book when it is known, else the PDF page."""
     if c["source"] == "zim":
         return f"{zim_title()}: {c['file']}"
-    page = f"p. {c['page']}" if c["page"] else None
-    return ", ".join(p for p in (c["file"], c.get("section"), page) if p)
+    page = c.get("printed") or c["page"]
+    return ", ".join(p for p in (book_name(c), c.get("section"), page and f"p. {page}") if p)
+
+
+def where(c):
+    """What the label leaves out to open the source: the file, when the label names the book instead, and the page
+    of the PDF, when the printed one is different. '' when nothing is missing."""
+    if c["source"] == "zim":
+        return ""
+    parts = [c["file"]] * bool(c.get("title"))
+    if c.get("printed") and c["printed"] != str(c["page"]):
+        parts.append(f"p. {c['page']} do PDF")
+    return ", ".join(parts)
+
+
+def cited_as(c):
+    """Rich text of a source: the label, and in gray what is needed to open it."""
+    return Text(label(c), style="cyan").append(f" · {where(c)}" if where(c) else "", style="dim")
 
 
 def neutralize(text):
@@ -1126,7 +1386,10 @@ def source_name(c):
     introduction or notes, which may not be the author's."""
     if c["source"] == "zim":
         return f"{zim_title()}, {'pergunta' if c.get('qa') else 'artigo'} \"{c['file']}\""
-    name = re.sub(r"[_-]+", " ", Path(c["file"]).stem)
+    if c.get("title"):
+        name = c["title"] + (f", de {c['author']}" if c.get("author") else "")
+    else:
+        name = re.sub(r"[_-]+", " ", Path(c["file"]).stem)
     if c.get("section"):
         name += f", {c['section']}"
     if c.get("commentary"):
@@ -1154,14 +1417,18 @@ def apply_citations(answer, chunks):
     cited ones first and in number order, and how many were cited."""
     groups = {}
     by_title = {}
+
+    def source(c):  # two copies of a book have the same label, but not the same file
+        return label(c), where(c)
+
     for i, c in enumerate(chunks, 1):
-        groups.setdefault(label(c), []).append(c)
+        groups.setdefault(source(c), []).append(c)
         if c["source"] == "zim":
             by_title.setdefault(c["file"].lower(), i)
     numbers = {}
 
     def number_of(i):
-        return numbers.setdefault(label(chunks[i - 1]), len(numbers) + 1)
+        return numbers.setdefault(source(chunks[i - 1]), len(numbers) + 1)
 
     def replace_ids(m):
         """An id that belongs to no chunk is removed, together with the space before it."""
@@ -1189,7 +1456,7 @@ def apply_citations(answer, chunks):
         nums = dict.fromkeys(n for line in loose for c in re.findall(CITATION, line) for n in re.findall(r"\d+", c))
         text = "\n".join(lines).rstrip() + (f"\n\n[{', '.join(nums)}]" if nums else "")
     order = sorted(groups, key=lambda g: numbers.get(g, len(groups) + 1))
-    return text, [(g, groups[g]) for g in order], len(numbers)
+    return text, [(g[0], groups[g]) for g in order], len(numbers)
 
 
 def clean(raw):
@@ -1276,8 +1543,8 @@ def show_sources(sources, cited, with_link):
     else:
         console.print("O modelo não indicou de onde tirou a resposta. Confira nas fontes consultadas (/source N):",
                       style="yellow")
-    for n, (name, chunks) in enumerate(sources[:cited or None], 1):
-        console.print(Text(f"  [{n}] ", style="dim").append(name, style="cyan"))
+    for n, (_, chunks) in enumerate(sources[:cited or None], 1):
+        console.print(Text(f"  [{n}] ", style="dim").append(cited_as(chunks[0])))
         if with_link and chunks[0]["source"] == "zim":
             url = article_url(chunks[0]["link"])
             console.print(Text(f"      {url}", style=f"dim link {url}"), overflow="fold")
@@ -1298,7 +1565,7 @@ def show_search(r, chars):
     for c in r["docs"] + r["zim"]:
         extra = (f"  cos {c['cos']:.2f}" + (f"  nota {c['score']:.2f}" if "score" in c else "")
                  + ("  exato" if c["exact"] else "") + ("  introdução ou notas" if c.get("commentary") else ""))
-        console.print(Text().append(label(c), style="cyan").append(extra, style="dim"))
+        console.print(cited_as(c).append(extra, style="dim"))
         if chars:
             console.print(Text("  " + " ".join(c["text"][:chars].split()), style="dim"))
 
@@ -1324,16 +1591,16 @@ def show_chunk(sources, arg):
     if not sources:
         console.print("Ainda não há fontes; faça uma pergunta primeiro.", style="dim")
     elif not arg.isdigit():
-        for n, (name, _) in enumerate(sources, 1):
-            console.print(Text(f"  [{n}] ", style="dim").append(name, style="cyan"))
+        for n, (_, chunks) in enumerate(sources, 1):
+            console.print(Text(f"  [{n}] ", style="dim").append(cited_as(chunks[0])))
         console.print("Use /source N para ver o texto de uma fonte.", style="dim")
     elif not 1 <= int(arg) <= len(sources):
         console.print(f"Escolha um número de 1 a {len(sources)}.", style="dim")
     else:
-        name, chunks = sources[int(arg) - 1]
+        _, chunks = sources[int(arg) - 1]
         for k, c in enumerate(chunks, 1):
-            title = name if len(chunks) == 1 else f"{name} (trecho {k} de {len(chunks)})"
-            console.print(Panel(Text(c["text"]), title=Text(title, style="cyan"), title_align="left"))
+            title = cited_as(c).append(f" (trecho {k} de {len(chunks)})" * (len(chunks) > 1), style="cyan")
+            console.print(Panel(Text(c["text"]), title=title, title_align="left"))
 
 
 def searching_label():
@@ -1676,6 +1943,8 @@ def main():
     if argv[:1] == ["index"]:  # old name of import, accepted but no longer shown
         argv[0] = "import"
     args = parser.parse_args(argv)
+    if DB.exists() and not getattr(args, "rebuild", False):
+        open_index().close()  # an index of an older version is updated now, before anything else is on screen
     args.func(args)
 
 

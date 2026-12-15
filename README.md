@@ -53,11 +53,12 @@ In interactive mode, `/help` lists the commands, `/source N` shows the text of s
 
 - **Formats:** PDFs are read page by page with PyMuPDF; EPUB, DOCX, TXT, Markdown and HTML with the standard library and Beautiful Soup, with no extra package.
 - **Chapters:** each chunk keeps its chapter or section, taken from the PDF's bookmarks, the EPUB's table of contents or the headings of the other formats. The title goes into the chunk's embedding and into the citation.
-- **Hybrid retrieval:** SQLite FTS5 keyword search and embeddings (Qwen3-Embedding-0.6B), combined with Reciprocal Rank Fusion. Questions like "lei 15" or "capítulo IV" also get exact-phrase matching, which puts the chunk first only in the book the question is about (the one of the best chunk the reranker approved).
+- **Title, author and printed page:** the book's title and author come from the document's own properties (PDF, EPUB, Word or HTML); values that say nothing, like "Microsoft Word - doc1", a user name or the site the file came from, are ignored and the file name is used instead. A PDF's printed page comes from its page labels or, failing that, from the page numbers in its headers and footers, which only count when nearby pages agree; otherwise the PDF page is cited.
+- **Hybrid retrieval:** SQLite FTS5 keyword search and embeddings (Qwen3-Embedding-0.6B), combined with Reciprocal Rank Fusion. The index keeps only the first 512 of the 1024 numbers of each vector (the model was trained for that), in 8 bits: 512 bytes per chunk instead of 4 KB, and the vectors stay in memory between questions. An index made by an older version is converted the first time it opens, without importing again. Questions like "lei 15" or "capítulo IV" also get exact-phrase matching, which puts the chunk first only in the book the question is about (the one of the best chunk the reranker approved).
 - **Introductions and notes weigh less:** they summarize the book in the words of the question and used to crowd out the work itself. Sections titled introduction, preface, notes, table of contents, index or bibliography give at most 1 chunk per answer, and the model is told that this text may be by a translator or editor.
 - **OCR fallback:** pages whose text can't be extracted go through Tesseract.
 - **Reranking:** a reranker (Qwen3-Reranker-0.6B) reads the 8 best candidates and only the ones it approves, at most 4, reach the language model.
-- **Grounded answers:** a small local model (Qwen3.5-4B by default) answers only from the retrieved chunks. Answers cite sources by number, like `[2]`, and end with a "Fontes" list with `file.pdf, chapter, p. N`, `book.epub, chapter` or the ZIM article. In interactive mode, `/source N` shows the exact text behind source N.
+- **Grounded answers:** a small local model (Qwen3.5-4B by default) answers only from the retrieved chunks. Answers cite sources by number, like `[2]`, and end with a "Fontes" list like `O Príncipe (Niccolò Machiavelli), chapter, p. 97`, `book.epub, chapter` or the ZIM article; in gray come the file name and the PDF page, when the citation doesn't show them. In interactive mode, `/source N` shows the exact text behind source N.
 - **Prompt-injection defense:** retrieved text is treated as data. It is wrapped in tags the content can't forge, the model only sees chunk ids, and citations it invents are dropped.
 - **Process safety:** the servers (llama-server and kiwix-serve, ports 18080-18083) are tied to a Windows job object, so they shut down even if the program crashes. While the interactive mode is open, the other commands reuse its servers.
 
@@ -68,11 +69,12 @@ python alexandria.py eval                 # measures retrieval with avaliacao.js
 python alexandria.py bench                # measures tokens/s (--ngl 0 uses only the CPU)
 ```
 
-`avaliacao.json` lists questions and where the answer is: `"file.pdf:page"`, `"book.epub:word in the chapter title"` for files without pages, `"zim:word in the title"`, or `[]` when the right answer is "not found". `eval` checks retrieval; `eval --full` also checks that the model cited the right source.
+`avaliacao.json` lists questions and where the answer is: `"file.pdf:page"` (the PDF page, not the printed one), `"book.epub:word in the chapter title"` for files without pages, `"zim:word in the title"`, or `[]` when the right answer is "not found". `eval` checks retrieval; `eval --full` also checks that the model cited the right source.
 
 ## Limitations
 
-- The cited page is the PDF file's page, which may differ from the printed page number. EPUB and the other formats have no fixed pages, so they are cited by chapter or section.
+- The printed page is a best guess: a PDF without page labels or page numbers in its text (a scan the OCR read poorly, two book pages per PDF page) is cited by the PDF page. EPUB and the other formats have no fixed pages, so they are cited by chapter or section.
+- Title and author depend on the document's properties: a file without them is cited by its name, and a wrong value in them shows up in the citation.
 - A PDF without bookmarks has no chapters in its citations, and its introduction counts as ordinary text.
 - EPUBs protected by DRM can't be read.
 - The model can make mistakes when summarizing: check the cited source.

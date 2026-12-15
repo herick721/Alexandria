@@ -37,8 +37,8 @@ Alexandria has two sides that share the same collection: an **assistant** that s
 - [x] Turn documents and the ZIM on and off (`/library`, `/on`, `/off` in `start`, by number, folder or part of the name), remembered between sessions, with no re-import
 - [x] EPUB, DOCX, TXT, Markdown and HTML, with no extra package
 - [x] Chapter or section of each chunk, from the PDF bookmarks, the EPUB table of contents or the headings, in the citation and in the embedding
-- [ ] Title, author and printed page, to cite "O Príncipe (Maquiavel), cap. XVII, p. 97"
-- [ ] Smaller vectors (fewer dimensions, 8 bits), so a large collection fits in memory, still with SQLite and numpy
+- [x] Title, author and printed page, to cite "O Príncipe (Maquiavel), cap. XVII, p. 97": title and author from the document's properties, ignoring the ones that say nothing; the printed page only in PDFs, from their page labels or the numbers in headers and footers, else the PDF page
+- [x] Smaller vectors (512 of the 1024 dimensions, 8 bits: 8 times smaller), kept in memory between questions, still with SQLite and numpy; an older index is converted the first time it opens, without importing again
 
 ## 3. A better assistant
 
