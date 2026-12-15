@@ -2,6 +2,9 @@
 
 Code is in English; everything the user sees (messages, help, the model prompt) is in Portuguese,
 because the library, the users and the answers are Brazilian Portuguese.
+
+The three models (language, embeddings, reranking) run on this PC through llama-server, or each one by API at a
+provider that speaks the OpenAI API (instalar.PROVIDERS, or a server of the user's own).
 """
 import argparse
 import concurrent.futures
@@ -30,9 +33,6 @@ from pathlib import Path
 
 import numpy as np
 import pymupdf
-import win32api
-import win32con
-import win32job
 from bs4 import BeautifulSoup
 from bs4.element import NavigableString, PreformattedString
 from rich.console import Console, Group
@@ -43,8 +43,14 @@ from rich.panel import Panel
 from rich.spinner import Spinner
 from rich.text import Text
 
-import instalar  # standard library only: the ZIM menu, the Kiwix catalog and downloads, shared with the installer
+import instalar  # standard library only: the ZIM and model menus, the Kiwix catalog, downloads and API keys
 
+WINDOWS = sys.platform == "win32"
+if WINDOWS:  # elsewhere (Linux, for tests in the cloud) the servers are stopped without a job object
+    import win32api
+    import win32con
+    import win32job
+EXE = ".exe" if WINDOWS else ""
 ROOT = Path(__file__).resolve().parent
 RESOURCES = ROOT / "recursos"
 LOGS = ROOT / "logs"
@@ -61,14 +67,18 @@ HISTORY = ROOT / "dados" / "historico.txt"
 WISHES = ROOT / "dados" / "desejos.txt"  # the wish list, one item per line
 ANSWERS_LOG = LOGS / "respostas.log"
 EVAL_FILE = ROOT / "avaliacao.json"
-LLAMA_SERVER = ROOT / "bin" / "llama" / "llama-server.exe"
-KIWIX_SERVE = ROOT / "bin" / "kiwix" / "kiwix-serve.exe"
-KIWIX_MANAGE = ROOT / "bin" / "kiwix" / "kiwix-manage.exe"
+LLAMA_SERVER = ROOT / "bin" / "llama" / f"llama-server{EXE}"
+KIWIX_SERVE = ROOT / "bin" / "kiwix" / f"kiwix-serve{EXE}"
+KIWIX_MANAGE = ROOT / "bin" / "kiwix" / f"kiwix-manage{EXE}"
 KIWIX_LIB = ROOT / "dados" / "kiwix-library.xml"
 TESSDATA = ROOT / "bin" / "tessdata"
-# Choices made by instalar.py (model, GPU). Without the file: default model.
+# Choices made by instalar.py (where each model runs, the local model, GPU). Without the file: everything local,
+# default model.
 CONFIG_FILE = ROOT / "dados" / "config.json"
 CONFIG = json.loads(CONFIG_FILE.read_text(encoding="utf-8")) if CONFIG_FILE.exists() else {}
+instalar.load_env()  # API keys kept in .env
+# Where each model runs: {"local": True} or the provider, model and key variable (instalar.role_setup()).
+LLM, EMB, RERANK = (instalar.role_setup(CONFIG, role) for role in ("linguagem", "busca", "selecao"))
 MODEL = RESOURCES / CONFIG.get("modelo", "Qwen3.5-4B-Q4_K_M.gguf")
 EMBEDDING_MODEL = RESOURCES / "Qwen3-Embedding-0.6B-Q8_0.gguf"
 RERANK_MODEL = RESOURCES / "qwen3-reranker-0.6b-q8_0.gguf"
@@ -109,6 +119,12 @@ MIN_RERANK = 0.25  # scores are almost always close to 0 or to 1
 # The right chunk for "Qual é a primeira lei do poder?" scored 0.02; chunks of other books that only shared
 # "Livro I" scored 0.000 to 0.003.
 EXACT_MIN_RERANK = 0.01
+# The thresholds above were measured with the local models. A model by API brings its own (instalar.PROVIDERS or
+# "limiar" and "limiar_zim" in config.json); without them the similarity lets every candidate through to the
+# reranker, which then decides alone.
+MIN_COS = EMB.get("min_cos", MIN_COS if EMB["local"] else 0.0)
+MIN_COS_ZIM = EMB.get("min_cos_zim", MIN_COS_ZIM if EMB["local"] else 0.0)
+MIN_RERANK = RERANK.get("min_score", MIN_RERANK)
 # Introductions, prefaces and notes of an edition summarize the book in the words of the question, so they won and
 # crowded out the work itself (a translator's introduction filled almost a quarter of the chunks sent).
 MAX_COMMENTARY = 1
@@ -142,6 +158,24 @@ INDEX_VERSION = 2
 LOOP_LINES = 6  # identical consecutive lines that count as the model looping
 LIMIT = 4  # chunks sent to the model: with the reranker, the best 4 are enough and the prompt stays small
 QUERY_INSTRUCTION = "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
+# Prefixes some embedding models were trained with, as (name pattern, question, chunk). Qwen3-Embedding takes an
+# instruction before the question and nothing before the chunks.
+EMBEDDING_PREFIXES = [(re.compile(r"qwen3-?embedding", re.I), QUERY_INSTRUCTION, ""),
+                      (re.compile(r"nomic-embed", re.I), "search_query: ", "search_document: "),
+                      (re.compile(r"(^|\W)e5\W|multilingual-e5", re.I), "query: ", "passage: "),
+                      (re.compile(r"embeddinggemma", re.I), "task: search result | query: ", "title: none | text: ")]
+# Embedding models trained so that the beginning of a vector still works (Matryoshka): the index keeps VECTOR_DIMS
+# numbers of their vectors. Of the others it keeps the whole vector ("dimensoes" in config.json changes that).
+SHORTENS = re.compile(r"qwen3-?embedding|text-embedding-3|gemini-embedding|nemotron|jina-embeddings-v[3-9]|"
+                      r"nomic-embed|embeddinggemma|voyage|arctic-embed", re.I)
+EMB_NAME = EMBEDDING_MODEL.name if EMB["local"] else EMB["model"]
+EMB_DIMS = int(EMB.get("dims", VECTOR_DIMS if SHORTENS.search(EMB_NAME) else 0))  # 0: the whole vector
+# Models by API: a request the provider refused for being busy or over its per-minute limit is tried again a few
+# times, waiting what it asks (at most API_MAX_WAIT seconds; a longer wait, as a daily limit, ends the request).
+API_RETRIES = 5
+API_MAX_WAIT = 60
+API_BATCH = 64  # chunks per embedding request by API (16 for the local server, whose slots are small)
+API_MAX_TOKENS = 4000  # models by API may think before answering, and that counts as tokens too
 NOT_FOUND = "Não achei essa informação na sua biblioteca."
 CITATION = r"\[\d+(?:, \d+)*\]"
 
@@ -184,17 +218,19 @@ HELP = """[bold]Commands[/]
   [cyan]/save URL[/]    [dim]/salvar URL[/]   saves a web page in the biblioteca folder
   [cyan]/wish[/]        [dim]/desejo[/]       your wish list, of books and ZIMs to get later: "/wish text" adds,
                              "/wish remove N" crosses out; right after a "not found", saves the question
+  [cyan]/models[/]      [dim]/modelos[/]      shows where each model runs and changes it: on this PC or by API
+                             (OpenRouter, OpenAI, Gemini, Claude, Groq, Ollama, another server...)
   [cyan]/help[/]        [dim]/ajuda[/]        shows this list
   [cyan]/exit[/]        [dim]/sair[/]         quits and stops the servers (or Ctrl+D)
 Ctrl+C stops an answer in progress; ↑↓ browse the history.
 The Portuguese names, in gray, also work."""
 COMMANDS = ["/help", "/search ", "/source ", "/zim ", "/library", "/on ", "/off ", "/download", "/save ", "/wish",
-            "/exit"]
+            "/models", "/exit"]
 # The interactive commands are in English; their Portuguese names still work.
 COMMAND_ALIASES = {"/ajuda": "/help", "/trecho": "/source", "/busca": "/search", "/buscar": "/search",
                    "/sair": "/exit", "/quit": "/exit", "/biblioteca": "/library", "/ligar": "/on",
                    "/desligar": "/off", "/baixar": "/download", "/salvar": "/save", "/desejo": "/wish",
-                   "/desejos": "/wish", "/wishlist": "/wish"}
+                   "/desejos": "/wish", "/wishlist": "/wish", "/modelos": "/models", "/model": "/models"}
 # Words that cross items out of the wish list: "/wish remove 2", "/desejo riscar 2".
 WISH_REMOVE = {"remove", "done", "riscar", "tirar", "apagar"}
 
@@ -306,7 +342,7 @@ def create_job():
     return job
 
 
-JOB = create_job()
+JOB = create_job() if WINDOWS else None
 
 
 @contextlib.contextmanager
@@ -321,10 +357,11 @@ def server_process(cmd, port, name, ready_url, timeout=300, reuse=True):
     LOGS.mkdir(exist_ok=True)
     with open(LOGS / f"{name}.log", "w", encoding="utf-8") as log:
         # Own process group: the Ctrl+C that interrupts an answer does not reach the servers.
-        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
-                                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
-        win32job.AssignProcessToJobObject(
-            JOB, win32api.OpenProcess(win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE, False, proc.pid))
+        group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, **group)
+        if WINDOWS:
+            win32job.AssignProcessToJobObject(
+                JOB, win32api.OpenProcess(win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE, False, proc.pid))
         try:
             deadline = time.time() + timeout
             while not responds(ready_url):
@@ -363,7 +400,12 @@ def require(*paths):
         sys.exit(f"Falta {', '.join(missing)}. Rode o instalador: python instalar.py")
 
 
-def llm_server(ctx=8192, gpu_layers=GPU_LAYERS, reuse=True):
+def llm_server():
+    """The language model's server, when it runs on this PC; by API there is none to start."""
+    return local_llm_server() if LLM["local"] else contextlib.nullcontext()
+
+
+def local_llm_server(ctx=8192, gpu_layers=GPU_LAYERS, reuse=True):
     require(LLAMA_SERVER, MODEL)
     cmd = [str(LLAMA_SERVER), "-m", str(MODEL), "--host", "127.0.0.1", "--port", str(PORT_LLM),
            "-ngl", str(gpu_layers), "-c", str(ctx), "--parallel", "1"]
@@ -378,6 +420,8 @@ def search_ctx_args():
 
 
 def embedding_server():
+    if not EMB["local"]:
+        return contextlib.nullcontext()
     require(LLAMA_SERVER, EMBEDDING_MODEL)
     cmd = [str(LLAMA_SERVER), "-m", str(EMBEDDING_MODEL), "--host", "127.0.0.1", "--port", str(PORT_EMB),
            "-ngl", str(GPU_LAYERS), "--embedding", *search_ctx_args()]
@@ -385,6 +429,8 @@ def embedding_server():
 
 
 def rerank_server():
+    if not RERANK["local"]:
+        return contextlib.nullcontext()
     require(LLAMA_SERVER, RERANK_MODEL)
     cmd = [str(LLAMA_SERVER), "-m", str(RERANK_MODEL), "--host", "127.0.0.1", "--port", str(PORT_RERANK),
            "-ngl", str(GPU_LAYERS), "--reranking", *search_ctx_args()]
@@ -448,33 +494,211 @@ def active_zims():
     return {name: book for name, book in zim_books().items() if name not in OFF}
 
 
-def embeddings(texts):
-    r = http_json(f"{URL_EMB}/v1/embeddings", {"input": texts})
-    data = sorted(r["data"], key=lambda d: d["index"])
-    m = np.array([d["embedding"] for d in data], dtype=np.float32)
-    return m / np.linalg.norm(m, axis=1, keepdims=True)
+class ApiError(Exception):
+    """A model by API failed in a way the user can act on; the message says what to do."""
 
 
-def short_vector(v):
-    """The first VECTOR_DIMS numbers of a vector, with length 1 again."""
-    v = np.asarray(v, dtype=np.float32)[:VECTOR_DIMS]
-    return v / np.linalg.norm(v)
+class ApiRejected(ApiError):
+    """The provider refused to read a text: its content screening flagged it (on Stack Overflow, HTML with
+    scripts was enough). Embeddings and reranking leave such a text out and go on with the others."""
 
 
-def pack_vector(v):
+def model_label(setup):
+    """How a model is named on screen: the provider and the model by API, the file on this PC."""
+    if not setup["local"]:
+        return setup["label"]
+    return {"linguagem": MODEL, "busca": EMBEDDING_MODEL, "selecao": RERANK_MODEL}[setup["role"]].stem
+
+
+def check_api():
+    """Before using the models by API: the ones that need a key must have it, and the provider must be known."""
+    for setup in (LLM, EMB, RERANK):
+        if setup["local"]:
+            continue
+        if not setup["url"] or not setup["model"]:
+            raise ApiError(f"Falta o endereço ou o nome do {instalar.ROLES[setup['role']]} em dados\\config.json. "
+                           "Escolha de novo com: python alexandria.py models")
+        if setup.get("key") and not instalar.api_key(setup):
+            raise ApiError(f"Falta a chave de {setup['name']} para o {instalar.ROLES[setup['role']]}. Rode: python "
+                           f"alexandria.py models (ou coloque {setup['key']}=sua-chave no arquivo .env, ao lado do "
+                           "Alexandria.bat).")
+
+
+def api_error(setup, error):
+    """An HTTP error of a provider as a message the user can act on, with the provider's own explanation."""
+    detail, meta = "", {}
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        body = json.loads(error.read() or b"{}")
+        found = body.get("error", body) if isinstance(body, dict) else body
+        detail = found.get("message") or found.get("detail") or "" if isinstance(found, dict) else str(found)
+        meta = found.get("metadata") or {} if isinstance(found, dict) else {}
+    # OpenRouter says only "Provider returned error" and puts the reason of the company that runs the model in
+    # metadata ("is temporarily rate-limited upstream...").
+    if isinstance(meta, dict) and isinstance(meta.get("raw"), str) and meta["raw"].strip():
+        detail = meta["raw"]
+    key = instalar.api_key(setup)
+    detail = " ".join((str(detail).replace(key, "…") if key else str(detail)).split())  # never shows the key
+    name, model, role = setup["name"], setup["model"], instalar.ROLES[setup["role"]]
+    change = "Troque com: python alexandria.py models (ou /models no modo interativo)."
+    hint = {401: f"{name} recusou a chave: confira se ela está certa. {change}",
+            402: f"Acabaram os créditos de {name} para {model}. Ponha créditos ou escolha um modelo grátis. {change}",
+            403: f"{name} recusou o pedido: a chave pode não ter acesso a {model}. {change}",
+            404: f"{name} não encontrou o modelo \"{model}\" ({role}); ele pode ter saído do ar. {change}",
+            429: f"{name} está recusando pedidos por limite de uso: os modelos grátis têm limite por minuto e por "
+                 f"dia. Tente mais tarde ou escolha outro modelo. {change}"}.get(
+        error.code, f"{name} respondeu com erro {error.code} ao {role}.")
+    if error.code == 429 and isinstance(meta, dict) and "upstream" in str(meta.get("limit_source", "")):
+        # The limit is the model's, shared by everyone who uses it for free, not the user's key.
+        hint = (f"{model} está congestionado: a empresa que roda esse modelo grátis "
+                f"({meta.get('provider_name') or name}) divide o limite entre todos que o usam e recusou o pedido. "
+                f"Tente de novo daqui a pouco ou escolha outro modelo. {change}")
+    rejected = error.code in (400, 422) and bool(re.search(r"safety|moderat|flagged", detail, re.I))
+    if rejected:
+        hint = f"{name} recusou o texto na triagem de conteúdo do {role} ({model})."
+    elif error.code == 404 and re.search(r"guardrail|data policy", detail, re.I):
+        # OpenRouter leaves out the models that the account's privacy settings or guardrails forbid.
+        link = re.search(r"https://\S+", detail)
+        hint = (f"As configurações da sua conta de {name} (privacidade ou guardrails) bloqueiam {model} ({role}): "
+                f"libere {f'em {link[0]}' if link else 'no site'} ou escolha outro modelo. {change}")
+    return (ApiRejected if rejected else ApiError)(hint + (f" Resposta de {name}: {detail[:300]}" if detail else ""))
+
+
+def retry_wait(error, attempt):
+    """Seconds to wait before trying a refused request again: what the provider asks, or 2, 4, 8... seconds."""
+    with contextlib.suppress(TypeError, ValueError):
+        return float(error.headers.get("Retry-After"))
+    with contextlib.suppress(TypeError, ValueError):  # OpenRouter says when the limit resets, in milliseconds
+        return float(error.headers.get("X-RateLimit-Reset")) / 1000 - time.time()
+    return 2.0 ** (attempt + 1)
+
+
+def api_open(setup, path, payload, timeout=120):
+    """Sends a request to a model by API and returns the open response. While the provider is busy or over its
+    per-minute limit (429, 5xx), waits and tries again a few times; other failures become ApiError."""
+    data = json.dumps(payload).encode()
+    headers = {"Content-Type": "application/json", **instalar.api_headers(setup)}
+    for attempt in range(API_RETRIES):
+        try:
+            return urllib.request.urlopen(urllib.request.Request(f"{setup['url']}/{path}", data, headers),
+                                          timeout=timeout)
+        except urllib.error.HTTPError as error:
+            wait = retry_wait(error, attempt) if error.code in (429, 500, 502, 503, 504, 529) else None
+            if wait is None or attempt == API_RETRIES - 1 or wait > API_MAX_WAIT:
+                raise api_error(setup, error) from None
+            console.print(f"({setup['name']} pediu para esperar: tentando de novo em {max(wait, 1):.0f} s)",
+                          style="dim")
+            time.sleep(max(wait, 1))
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            reason = getattr(error, "reason", error)
+            here = re.search(r"//(localhost|127\.|\[::1\])", setup["url"])  # a program on this PC
+            raise ApiError(f"Não consegui falar com {setup['name']} ({reason}). " + (
+                f"O programa precisa estar aberto e servindo em {setup['url']}." if here else
+                "Modelos por API precisam de internet.")) from None
+
+
+def api_json(setup, path, payload):
+    with api_open(setup, path, payload) as resp:
+        return json.load(resp)
+
+
+def embedding_style(question):
+    """What goes before each text and in the request, for the question or for the chunks: the prefix the model was
+    trained with (EMBEDDING_PREFIXES, or the suggestion's "query"/"passage" in instalar.py) and extra fields."""
+    kind = "query" if question else "passage"
+    own = EMB.get(kind) or {}
+    prefix = next((p[1 if question else 2] for p in EMBEDDING_PREFIXES if p[0].search(EMB_NAME)), "")
+    return own.get("prefix", prefix), own.get("extra", {})
+
+
+def api_split(send, texts, top=True):
+    """Results of send(texts) by API, one per text. When the provider refuses some text (ApiRejected), sends each
+    half again, and a text refused alone gets None. Raises when it refuses them all."""
+    try:
+        return send(texts)
+    except ApiRejected:
+        if len(texts) == 1 and top:
+            raise
+        if len(texts) == 1:
+            return [None]
+        half = len(texts) // 2
+        results = api_split(send, texts[:half], False) + api_split(send, texts[half:], False)
+        if top and all(r is None for r in results):
+            raise
+        return results
+
+
+def embeddings(texts, extra=None):
+    """Vectors of length 1, from the embedding model on this PC or by API, in the order of the texts. A text the
+    provider refuses to read (api_split()) gets a vector of zeros: its cosine with any other is 0."""
+    if not texts:
+        return np.empty((0, 0), dtype=np.float32)
+    if EMB["local"]:
+        r = http_json(f"{URL_EMB}/v1/embeddings", {"input": texts})
+        rows = [d["embedding"] for d in sorted(r["data"], key=lambda d: d.get("index", 0))]
+    else:
+        def send(part):
+            r = api_json(EMB, "embeddings", {"model": EMB["model"], "input": part, **(extra or {})})
+            return [d["embedding"] for d in sorted(r["data"], key=lambda d: d.get("index", 0))]
+        rows = api_split(send, texts)
+    dims = len(next(v for v in rows if v is not None))
+    m = np.array([np.zeros(dims) if v is None else v for v in rows], dtype=np.float32)
+    norms = np.linalg.norm(m, axis=1, keepdims=True)
+    return np.divide(m, norms, out=np.zeros_like(m), where=norms > 0)
+
+
+def embed_passages(texts):
+    """Vectors of chunks, the way the model expects them."""
+    prefix, extra = embedding_style(False)
+    return embeddings([prefix + t for t in texts], extra)
+
+
+def embed_question(question, passages=()):
+    """The question's vector and the vectors of some chunks, in a single request when the model takes both the same
+    way (by API, each request costs time and counts in the provider's limits)."""
+    (q_prefix, q_extra), (p_prefix, p_extra) = embedding_style(True), embedding_style(False)
+    if q_extra == p_extra:
+        m = embeddings([q_prefix + question] + [p_prefix + t for t in passages], q_extra)
+        q, others = m[0], m[1:]
+    else:
+        q, others = embeddings([q_prefix + question], q_extra)[0], embed_passages(list(passages))
+    if not q.any():  # refused by the provider, with chunks that it accepted
+        raise ApiRejected(f"{EMB['name']} recusou a pergunta na triagem de conteúdo do modelo de busca "
+                          f"({EMB['model']}). Escreva de outro jeito ou troque o modelo com: python alexandria.py "
+                          "models (ou /models no modo interativo).")
+    return q, others
+
+
+def short_vector(v, dims=EMB_DIMS):
+    """The first dims numbers of a vector (all of them with 0), with length 1 again."""
+    v = np.asarray(v, dtype=np.float32)[:dims or None]
+    norm = np.linalg.norm(v)
+    return v / norm if norm else v  # zeros: a text the provider refused to read
+
+
+def pack_vector(v, dims=EMB_DIMS):
     """A chunk's vector as the index keeps it: short_vector() in 8 bits. Each vector has its own scale (its largest
     number becomes 127), which the cosine ignores."""
-    v = short_vector(v)
-    return np.round(v * (127 / np.abs(v).max())).astype(np.int8).tobytes()
+    v = short_vector(v, dims)
+    top = np.abs(v).max()
+    return np.round(v * (127 / top if top else 0)).astype(np.int8).tobytes()
 
 
 def rerank(question, texts):
     """Relevance score of each text for the question, from the reranking model (it reads both together)."""
-    r = http_json(f"{URL_RERANK}/v1/rerank", {"query": question, "documents": texts})
-    scores = [0.0] * len(texts)
-    for d in r["results"]:
-        scores[d["index"]] = d["relevance_score"]
-    return scores
+    def scores(r, count):
+        found = [0.0] * count
+        for d in r.get("results") or r.get("data") or []:  # Voyage answers in "data"
+            found[d["index"]] = d.get("relevance_score", d.get("score", 0.0))
+        return found
+
+    if RERANK["local"]:
+        return scores(http_json(f"{URL_RERANK}/v1/rerank", {"query": question, "documents": texts}), len(texts))
+
+    def send(part):
+        return scores(api_json(RERANK, "rerank", {"model": RERANK["model"], "query": question, "documents": part,
+                                                  "top_n": len(part)}), len(part))
+    # A text the provider refuses to read scores 0, below any threshold.
+    return [0.0 if s is None else s for s in api_split(send, texts)]
 
 
 def classify_page(text):
@@ -548,7 +772,8 @@ def move_old_library():
 def open_index():
     """Opens the document index, creating it if needed. The 'arquivos' table records the size, date, title and author
     of each imported document; an index made before it adopts the documents it already holds, so they are not read
-    again. An index made by an older version is brought up to date by upgrade_index()."""
+    again. The 'meta' table records which embedding model made the vectors (embedding_id()). An index made by an
+    older version is brought up to date by upgrade_index()."""
     DB.parent.mkdir(exist_ok=True)
     con = sqlite3.connect(DB)
     with con:
@@ -567,11 +792,121 @@ def open_index():
                     stat = files[name].stat()
                     con.execute("INSERT INTO arquivos(arquivo, tamanho, modificado) VALUES (?, ?, ?)",
                                 (name, stat.st_size, stat.st_mtime))
+        con.execute("CREATE TABLE IF NOT EXISTS meta(chave TEXT PRIMARY KEY, valor TEXT)")
         if new:
             con.execute(f"PRAGMA user_version = {INDEX_VERSION}")
+            set_meta(con, "busca", embedding_id())
     if con.execute("PRAGMA user_version").fetchone()[0] < INDEX_VERSION:
         upgrade_index(con)
     return con
+
+
+def embedding_id():
+    """What the index records about its vectors: the embedding model and how many numbers of each vector it keeps.
+    Vectors of different models can't be compared, so a new model means making them all again (reembed_library())."""
+    return f"{EMB_NAME} ({EMB_DIMS or 'todos'})"
+
+
+OLD_EMBEDDING_ID = f"{EMBEDDING_MODEL.name} ({VECTOR_DIMS})"  # indexes made before the 'meta' table
+
+
+def index_meta(con, key, default=None):
+    row = con.execute("SELECT valor FROM meta WHERE chave = ?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_meta(con, key, value):
+    con.execute("INSERT OR REPLACE INTO meta(chave, valor) VALUES (?, ?)", (key, str(value)))
+
+
+def embedding_changed(con):
+    """True when the index holds chunks whose vectors were made by another embedding model, or keep another number of
+    values: they can't be compared with the question's vector until they are made again. An empty index just takes
+    the current model."""
+    if index_meta(con, "busca", OLD_EMBEDDING_ID) == embedding_id():
+        return False
+    if con.execute("SELECT 1 FROM trechos LIMIT 1").fetchone():
+        return True
+    with con:
+        set_meta(con, "busca", embedding_id())
+    return False
+
+
+def reembed_library(con):
+    """After the embedding model changes: makes every chunk's vector again with the new model, from the texts the
+    index keeps (no document is read again, no OCR). The new vectors wait in a table of their own and replace the
+    old ones all at once at the end; an interrupted run keeps what it made and goes on from there next time."""
+    with con:
+        con.execute("CREATE TABLE IF NOT EXISTS vetores_novos(id INTEGER PRIMARY KEY, emb BLOB)")
+        if index_meta(con, "busca_nova") != embedding_id():  # left by another model: starts over
+            con.execute("DELETE FROM vetores_novos")
+            set_meta(con, "busca_nova", embedding_id())
+    todo = con.execute("SELECT id, secao, texto FROM trechos WHERE id NOT IN (SELECT id FROM vetores_novos) "
+                       "ORDER BY id").fetchall()
+    total = con.execute("SELECT count(*) FROM trechos").fetchone()[0]
+    batch = 16 if EMB["local"] else API_BATCH
+    t0, refused = time.time(), 0
+    with console.status("") as status:
+        for i in range(0, len(todo), batch):
+            status.update(Text(f"Preparando a biblioteca para o novo modelo de busca: {total - len(todo) + i} de "
+                               f"{total} trechos"))
+            rows = todo[i:i + batch]
+            # The section title goes with the text, as in import_library().
+            vectors = embed_passages([f"{section}\n{text}" if section else text for _, section, text in rows])
+            refused += int((~vectors.any(axis=1)).sum())
+            with con:
+                con.executemany("INSERT INTO vetores_novos(id, emb) VALUES (?, ?)",
+                                [(row[0], pack_vector(v)) for row, v in zip(rows, vectors)])
+    before = con.execute("SELECT length(emb) FROM trechos LIMIT 1").fetchone()
+    with con:
+        con.execute("UPDATE trechos SET emb = (SELECT emb FROM vetores_novos n WHERE n.id = trechos.id)")
+        con.execute("DROP TABLE vetores_novos")
+        con.execute("DELETE FROM meta WHERE chave = 'busca_nova'")
+        set_meta(con, "busca", embedding_id())
+    if before != con.execute("SELECT length(emb) FROM trechos LIMIT 1").fetchone():
+        con.execute("VACUUM")  # vectors of another size: frees the space of the old ones
+    console.print(f"Biblioteca pronta para o novo modelo de busca em {time.time() - t0:.0f} s.", style="dim")
+    refused_note(refused)
+
+
+def refused_note(refused):
+    """Tells about chunks the embedding provider refused to read: the search finds them only by their words."""
+    if refused:
+        console.print(f"{EMB['name']} recusou {plural(refused, 'trecho')} na triagem de conteúdo dele: "
+                      f"{'esses só são achados' if refused > 1 else 'esse só é achado'} pelas palavras, não pelo "
+                      "sentido.", style="yellow")
+
+
+def index_outdated():
+    """True when the index's vectors are of another embedding model: library_ready() makes them again."""
+    if not DB.exists():
+        return False
+    with contextlib.closing(open_index()) as con:
+        return embedding_changed(con)
+
+
+def library_ready(ask=True):
+    """Makes sure the index's vectors come from the current embedding model. When the model changed, offers to make
+    them again (only the vectors: the documents are not read again) and does it. Returns False when they stay as
+    they were: the documents are left out of the search until then. Needs the embedding server."""
+    if not DB.exists():
+        return True
+    with contextlib.closing(open_index()) as con:
+        if not embedding_changed(con):
+            return True
+        chunks, chars = con.execute("SELECT count(*), coalesce(sum(length(texto)), 0) FROM trechos").fetchone()
+        old, new = index_meta(con, "busca", OLD_EMBEDDING_ID), embedding_id()
+        if old.rsplit(" (", 1)[0] != new.rsplit(" (", 1)[0]:  # the models' names, without the vector sizes
+            old, new = old.rsplit(" (", 1)[0], new.rsplit(" (", 1)[0]
+        tokens = f"{chars / 4e3:,.0f}".replace(",", ".")  # about 4 characters per token
+        cost = f", cerca de {tokens} mil tokens por API" if not EMB["local"] else ""
+        console.print(f"O modelo de busca mudou ({old} → {new}): a biblioteca precisa ser preparada de novo para ele, "
+                      f"só os vetores, sem ler os documentos de novo ({plural(chunks, 'trecho')}{cost}).")
+        if ask and not instalar.confirm("Preparar agora?"):
+            console.print("Até lá, os documentos ficam fora da busca.", style="yellow")
+            return False
+        reembed_library(con)
+    return True
 
 
 def add_columns(con, table, columns):
@@ -625,7 +960,8 @@ def upgrade_index(con):
                                       (4 * EMBEDDING_DIMS,)).fetchall():
                 with con:
                     con.executemany("UPDATE trechos SET emb = ? WHERE id = ?",
-                                    [(pack_vector(np.frombuffer(emb, dtype=np.float32)), i) for i, emb in rows])
+                                    [(pack_vector(np.frombuffer(emb, dtype=np.float32), VECTOR_DIMS), i)
+                                     for i, emb in rows])
             con.execute(f"PRAGMA user_version = {INDEX_VERSION}")
             status.update("Liberando o espaço que os vetores antigos ocupavam…")
             con.execute("VACUUM")
@@ -997,6 +1333,9 @@ def import_library(rebuild=False):
     require(TESSDATA / "por.traineddata")
     pymupdf.TOOLS.mupdf_display_errors(False)
     with contextlib.closing(open_index()) as con:
+        if embedding_changed(con):  # library_ready() was declined: vectors of two models must not mix
+            return 0
+        batch = 16 if EMB["local"] else API_BATCH
         for name in removed:
             with con:
                 forget_file(con, name)
@@ -1022,10 +1361,11 @@ def import_library(rebuild=False):
                       for page, section, text in parts for c in split_chunks(text)]
             vectors = []
             with console.status("") as status:
-                for i in range(0, len(chunks), 16):
+                for i in range(0, len(chunks), batch):
                     status.update(Text(f"Preparando {name} para a busca: {i} de {len(chunks)} trechos"))
                     # The section title goes with the text, so "capítulo sobre a alma" finds the chapter.
-                    vectors.append(embeddings([f"{s}\n{c}" if s else c for _, s, _, c in chunks[i:i + 16]]))
+                    vectors.append(embed_passages([f"{s}\n{c}" if s else c for _, s, _, c in chunks[i:i + batch]]))
+            refused_note(sum(int((~v.any(axis=1)).sum()) for v in vectors))
             with con:
                 forget_file(con, name)
                 for (page, section, commentary, text), v in zip(chunks, np.vstack(vectors) if vectors else []):
@@ -1204,6 +1544,7 @@ def off_note(where=""):
 
 
 def cmd_import(args):
+    check_api()
     if args.paths:
         copy_to_library(args.paths)
     if not library_files():
@@ -1212,13 +1553,14 @@ def cmd_import(args):
                       "caminho\\do\\arquivo).")
         return
     changed, removed = library_changes()
-    if not changed and not removed and not args.rebuild:
+    if not changed and not removed and not args.rebuild and not index_outdated():
         console.print("Nada novo: a biblioteca já está pronta para a busca "
                       f"({plural(library_stats()[0], 'documento')}).")
         return
     t0 = time.time()
     with embedding_server():
-        import_library(args.rebuild)
+        if args.rebuild or library_ready():
+            import_library(args.rebuild)
     files, chunks = library_stats()
     console.print(f"Pronto em {time.time() - t0:.0f} s: {plural(files, 'documento')} na biblioteca "
                   f"[dim]({plural(chunks, 'trecho')})[/].")
@@ -1263,6 +1605,9 @@ def search_docs(question, q, limit):
     if not DB.exists():
         return [], 0.0
     con = open_index()  # brings an index of an older version up to date
+    if embedding_changed(con):  # vectors of another embedding model: library_ready() or warn_library() told the user
+        con.close()
+        return [], 0.0
     off = sorted(OFF)  # turned off with /off
     marks = ",".join("?" * len(off))
     skip = f"rowid NOT IN (SELECT id FROM trechos WHERE arquivo IN ({marks}))"
@@ -1271,7 +1616,7 @@ def search_docs(question, q, limit):
     if not on.any():
         con.close()
         return [], 0.0
-    cos = doc_cosines(vectors, short_vector(q))
+    cos = doc_cosines(vectors, short_vector(q, vectors["dims"]))
     cos[~on] = -np.inf
     ids = vectors["ids"]
     best = np.argpartition(-cos, min(CANDIDATES, len(cos)) - 1)[:CANDIDATES]
@@ -1321,20 +1666,23 @@ VECTORS = {}  # the chunks' vectors, kept in memory between questions by doc_vec
 def doc_vectors(con):
     """Every chunk's vector, read from the index once and again only when the index changes (an import, here or in
     another window): {"ids", "files": {file: number}, "file_of": number of each chunk's file, "matrix": 8-bit
-    vectors, "inverse": 1 / length of each vector}, in id order."""
+    vectors, "inverse": 1 / length of each vector, "dims": numbers in each vector}, in id order."""
     stamp = DB.stat().st_mtime_ns, DB.stat().st_size
     if VECTORS.get("stamp") == stamp:
         return VECTORS
+    first = con.execute("SELECT length(emb) FROM trechos LIMIT 1").fetchone()  # every vector has the same size
+    dims = first[0] if first else EMB_DIMS or VECTOR_DIMS
     query = "FROM trechos WHERE length(emb) = ?"
-    n = con.execute(f"SELECT count(*) {query}", (VECTOR_DIMS,)).fetchone()[0]
+    n = con.execute(f"SELECT count(*) {query}", (dims,)).fetchone()[0]
     ids, file_of = np.empty(n, dtype=np.int64), np.empty(n, dtype=np.int32)
-    matrix, inverse, files = np.empty((n, VECTOR_DIMS), dtype=np.int8), np.empty(n, dtype=np.float32), {}
-    for k, (i, file, emb) in enumerate(con.execute(f"SELECT id, arquivo, emb {query} ORDER BY id", (VECTOR_DIMS,))):
+    matrix, inverse, files = np.empty((n, dims), dtype=np.int8), np.empty(n, dtype=np.float32), {}
+    for k, (i, file, emb) in enumerate(con.execute(f"SELECT id, arquivo, emb {query} ORDER BY id", (dims,))):
         ids[k], file_of[k], matrix[k] = i, files.setdefault(file, len(files)), np.frombuffer(emb, dtype=np.int8)
     for start in range(0, n, VECTOR_BLOCK):
-        inverse[start:start + VECTOR_BLOCK] = 1 / np.linalg.norm(
-            matrix[start:start + VECTOR_BLOCK].astype(np.float32), axis=1)
-    VECTORS.update(stamp=stamp, ids=ids, files=files, file_of=file_of, matrix=matrix, inverse=inverse)
+        norms = np.linalg.norm(matrix[start:start + VECTOR_BLOCK].astype(np.float32), axis=1)
+        # A chunk the provider refused to read has a vector of zeros: cosine 0, found only by its words.
+        inverse[start:start + VECTOR_BLOCK] = np.divide(1, norms, out=np.zeros_like(norms), where=norms > 0)
+    VECTORS.update(stamp=stamp, ids=ids, files=files, file_of=file_of, matrix=matrix, inverse=inverse, dims=dims)
     return VECTORS
 
 
@@ -1389,9 +1737,9 @@ def search_zims(pattern, limit, books):
         return list(zip(books, pool.map(search, books)))
 
 
-def search_zim(question, q, limit):
-    """Searches the ZIMs that are on, all at the same time, splits the best articles into chunks and sorts them by
-    similarity to the question."""
+def zim_candidates(question):
+    """Searches the ZIMs that are on, all at the same time, splits the best articles into chunks and keeps the
+    ZIM_CHUNKS (shared by the ZIMs) with most words of the question, for rank_zim()."""
     terms = keywords(question)
     books = list(active_zims().values()) if terms else []
     found = [(book, article) for book, articles in search_zims(" ".join(terms), ZIM_ARTICLES, books)
@@ -1408,15 +1756,24 @@ def search_zim(question, q, limit):
                     {"source": "zim", "zim": book["title"], "file": title, "link": article["link"], "exact": False,
                      "qa": qa, "text": f"{title}\n{kind}{c}"})
     if not by_zim:
-        return [], 0.0
+        return []
 
     # Keyword pre-selection: each embedding costs ~0.25 s on a mid-range GPU. The ZIMs share the ZIM_CHUNKS.
     def points(c):
         text = strip_accents(c["text"].lower())
         return sum(strip_accents(t) in text for t in terms)
     share = max(3, -(-ZIM_CHUNKS // len(books)))
-    candidates = [c for chunks in by_zim.values() for c in sorted(chunks, key=points, reverse=True)[:share]]
-    for c, s in zip(candidates, embeddings([c["text"] for c in candidates]) @ q):
+    return [c for chunks in by_zim.values() for c in sorted(chunks, key=points, reverse=True)[:share]]
+
+
+def rank_zim(candidates, vectors, q, limit):
+    """The ZIM chunks most similar to the question (vectors: theirs), and the highest cosine. A chunk the provider
+    refused to read (a vector of zeros) is left out."""
+    candidates = [c for c, v in zip(candidates, vectors) if v.any()]
+    vectors = vectors[vectors.any(axis=1)] if len(vectors) else vectors
+    if not candidates:
+        return [], 0.0
+    for c, s in zip(candidates, vectors @ q):
         c["cos"] = float(s)
     candidates.sort(key=lambda c: c["cos"], reverse=True)
     return candidates[:limit], candidates[0]["cos"]
@@ -1425,8 +1782,12 @@ def search_zim(question, q, limit):
 def keep_exact(candidates):
     """An exact phrase ("lei 15", "capítulo 4", "Livro I") puts its chunk first only in the document the question
     is about: the one of the best chunk the reranker approved. In other documents it is an ordinary chunk; with no
-    approved chunk, it needs EXACT_MIN_RERANK. Otherwise any book with a "Livro I" pushed the right one out."""
+    approved chunk, it needs EXACT_MIN_RERANK. Otherwise any book with a "Livro I" pushed the right one out. A
+    reranker by API often scores unrelated chunks above EXACT_MIN_RERANK, so there, with no approved chunk, the
+    exact-phrase chunk with the best score chooses the document."""
     approved = [c for c in candidates if c["source"] == "doc" and not c["exact"] and c["score"] >= MIN_RERANK]
+    if not approved and not RERANK["local"]:
+        approved = [c for c in candidates if c["exact"] and c["score"] >= EXACT_MIN_RERANK]
     main = max(approved, key=lambda c: c["score"])["file"] if approved else None
     for c in candidates:
         c["exact"] = c["exact"] and (c["file"] == main if main else c["score"] >= EXACT_MIN_RERANK)
@@ -1436,11 +1797,14 @@ def retrieve(question, limit):
     """Chunks from the documents and the ZIM. Each source only joins if it has something relevant (cosine above the
     threshold); candidates from the sources that joined go through the reranker, and only the ones it approves
     (or exact-phrase hits) are sent to the model."""
-    q = embeddings([QUERY_INSTRUCTION + question])[0]
+    zim = zim_candidates(question)
+    q, zim_vectors = embed_question(question, [c["text"] for c in zim])  # one request for both
     docs, cos_docs = search_docs(question, q, RERANK_CANDIDATES)
-    zim, cos_zim = search_zim(question, q, RERANK_CANDIDATES)
-    docs_ok = cos_docs >= MIN_COS or any(c["exact"] for c in docs)
-    zim_ok = cos_zim >= MIN_COS_ZIM
+    zim, cos_zim = rank_zim(zim, zim_vectors, q, RERANK_CANDIDATES)
+    # bool(): with a threshold of 0 (a model by API without its own), a source with nothing must not take the place
+    # of the other.
+    docs_ok = bool(docs) and (cos_docs >= MIN_COS or any(c["exact"] for c in docs))
+    zim_ok = bool(zim) and cos_zim >= MIN_COS_ZIM
     if docs_ok and zim_ok:
         candidates = docs[:RERANK_CANDIDATES // 2] + zim[:RERANK_CANDIDATES // 2]
     else:
@@ -1596,21 +1960,37 @@ def cut_loop(raw):
     return "\n".join(lines)
 
 
+def open_answer(messages, retry):
+    """Starts the model's answer, streaming: on the llama-server, without thinking and, when trying again, without
+    its cache; by API, only the fields every provider accepts (and the extra ones of the model's suggestion)."""
+    temperature = 0.3 if retry else 0
+    if not LLM["local"]:
+        payload = {"model": LLM["model"], "messages": messages, "temperature": temperature,
+                   "max_tokens": API_MAX_TOKENS, "stream": True, **LLM.get("extra", {})}
+        return api_open(LLM, "chat/completions", payload, timeout=600)
+    payload = {"messages": messages, "temperature": temperature, "max_tokens": 900, "stream": True,
+               "chat_template_kwargs": {"enable_thinking": False}, **({"cache_prompt": False} if retry else {})}
+    req = urllib.request.Request(f"{URL_LLM}/v1/chat/completions", json.dumps(payload).encode(),
+                                 {"Content-Type": "application/json"})
+    return urllib.request.urlopen(req, timeout=600)
+
+
 def generate(question, chunks, on_update=None):
     """Asks the model for the answer, streaming. Returns the raw text, the finish reason ("length", "loop"...)
     and the timings. If the model loops, tries once more without the server cache and with a little randomness."""
-    for extra in ({}, {"temperature": 0.3, "cache_prompt": False}):
-        payload = {"messages": build_messages(question, chunks), "temperature": 0, "max_tokens": 900,
-                   "stream": True, "chat_template_kwargs": {"enable_thinking": False}, **extra}
-        req = urllib.request.Request(f"{URL_LLM}/v1/chat/completions", json.dumps(payload).encode(),
-                                     {"Content-Type": "application/json"})
+    for retry in (False, True):
         raw, finish, timings = "", None, {}
-        with urllib.request.urlopen(req, timeout=600) as resp:
+        with open_answer(build_messages(question, chunks), retry) as resp:
             for line in resp:
                 line = line.decode("utf-8").strip()
-                if not line.startswith("data: ") or line == "data: [DONE]":
-                    continue
-                event = json.loads(line[6:])
+                data = line[5:].strip() if line.startswith("data:") else "[DONE]"
+                if data == "[DONE]":
+                    continue  # also the keep-alive comments some providers send (": PROCESSING")
+                event = json.loads(data)
+                if not LLM["local"] and event.get("error"):  # a provider that failed after starting to answer
+                    error = event["error"]
+                    raise ApiError(f"{LLM['name']} falhou no meio da resposta: "
+                                   f"{error.get('message', error) if isinstance(error, dict) else error}")
                 timings = event.get("timings", timings)
                 new = ""
                 for choice in event.get("choices", []):
@@ -1627,9 +2007,9 @@ def generate(question, chunks, on_update=None):
             break
     LOGS.mkdir(exist_ok=True)
     with open(ANSWERS_LOG, "a", encoding="utf-8") as log:
-        log.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "question": question,
-                              "chunks": [label(c) for c in chunks], "answer": raw, "finish": finish},
-                             ensure_ascii=False) + "\n")
+        log.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "model": model_label(LLM),
+                              "question": question, "chunks": [label(c) for c in chunks], "answer": raw,
+                              "finish": finish}, ensure_ascii=False) + "\n")
     return raw, finish, timings
 
 
@@ -1733,7 +2113,10 @@ def warn_library():
     """Warns once, before searching, when documents of biblioteca are not in the index yet (or nothing is
     there)."""
     changed, removed = library_changes()
-    if changed or removed:
+    if index_outdated():
+        console.print("O modelo de busca mudou: os documentos ficam fora da busca até a biblioteca ser preparada para "
+                      "ele. Rode: python alexandria.py import (ou abra o modo interativo).", style="yellow")
+    elif changed or removed:
         n = len(changed) + len(removed)
         console.print(f"{n} documento{'s' * (n > 1)} novo{'s' * (n > 1)} ou alterado{'s' * (n > 1)} ainda fora da "
                       "busca. Para incluir, abra o modo interativo (python alexandria.py) ou rode: python "
@@ -1816,6 +2199,8 @@ def run_line(line, state, limit):
             save_page(url)
     elif command == "/wish":
         wish(rest, state)
+    elif command == "/models":
+        change_models()
     elif command:
         console.print(Text(f"Comando desconhecido: {typed}. /help lista os comandos."))
     else:
@@ -1867,20 +2252,28 @@ def library_summary():
 
 
 def cmd_start(args):
-    console.print(Panel.fit("[bold]Alexandria[/]  biblioteca offline com IA local", border_style="cyan"))
+    local = all(setup["local"] for setup in (LLM, EMB, RERANK))
+    console.print(Panel.fit("[bold]Alexandria[/]  " + ("biblioteca offline com IA local" if local else
+                                                     "biblioteca com IA"), border_style="cyan"))
+    check_api()
     with contextlib.ExitStack() as stack:
-        # (what the user reads, the technical name for advanced users, server)
-        for name, detail, server in (("acervo offline", "kiwix", kiwix_server),
-                                     ("busca", "embeddings", embedding_server),
-                                     ("seleção de trechos", "reranker", rerank_server),
-                                     ("modelo de linguagem", MODEL.stem, llm_server)):
+        # (what the user reads, the technical name for advanced users, where it runs, server)
+        for name, detail, setup, server in (("acervo offline", "kiwix", None, kiwix_server),
+                                            ("busca", "embeddings", EMB, embedding_server),
+                                            ("seleção de trechos", "reranker", RERANK, rerank_server),
+                                            ("modelo de linguagem", MODEL.stem, LLM, llm_server)):
             if server is kiwix_server and not zim_files():
+                continue
+            if setup and not setup["local"]:
+                console.print(f"[green]✓[/] {name} [dim](por API: {escape(setup['label'])})[/]")
                 continue
             t0 = time.time()
             with console.status(f"Carregando {name}…"):
                 stack.enter_context(server())
             console.print(f"[green]✓[/] {name} [dim]({escape(detail)}) {time.time() - t0:.0f} s[/]")
-        if any(library_changes()):  # documents added, changed or removed since the last import
+        # Documents added, changed or removed since the last import, after the vectors of another embedding model
+        # are made again.
+        if library_ready() and any(library_changes()):
             import_library()
         console.print(f"{library_summary()} Digite uma pergunta ou /help.\n")
         # sources: of the last answer, for /source; missing: the last question without an answer, for /wish;
@@ -1892,6 +2285,8 @@ def cmd_start(args):
                     break
             except KeyboardInterrupt:
                 console.print("(interrompido)", style="dim")
+            except ApiError as error:
+                console.print(Text(str(error), style="red"))
             except (urllib.error.URLError, OSError) as error:
                 console.print(Text(f"Algo falhou ao falar com um dos servidores ({error}). Se continuar, feche e "
                                    "abra o Alexandria de novo; os detalhes ficam na pasta logs.", style="red"))
@@ -1902,8 +2297,9 @@ def cmd_start(args):
 
 
 def cmd_ask(args):
+    check_api()
     warn_library()
-    cold = not port_in_use(PORT_LLM)  # no interactive mode open: this command loads everything by itself
+    cold = LLM["local"] and not port_in_use(PORT_LLM)  # no interactive mode open: this command loads it by itself
     with embedding_server(), rerank_server(), kiwix_server():
         r = retrieve(args.question, args.limit)
     chunks = r["chunks"]
@@ -1927,6 +2323,7 @@ def cmd_ask(args):
 
 
 def cmd_search(args):
+    check_api()
     warn_library()
     with embedding_server(), rerank_server(), kiwix_server():
         r = retrieve(args.query, args.limit)
@@ -1954,20 +2351,27 @@ def matches(expected, c):
 
 def cmd_eval(args):
     cases = json.loads(EVAL_FILE.read_text(encoding="utf-8"))
+    check_api()
     if OFF:
         console.print("(o eval usa a biblioteca inteira, inclusive o que está desligado no /library)", style="dim")
         OFF.clear()
+    roles = [("busca", EMB), ("seleção", RERANK)] + [("linguagem", LLM)] * args.full
+    console.print("Modelos: " + "; ".join(f"{name} {model_label(setup)}" for name, setup in roles), style="dim")
     count = {"ok": 0, "falha": 0, "?": 0}
     marks = {"ok": "[green]✓[/]", "falha": "[red]✗[/]", "?": "[yellow]?[/]"}
+    t0 = time.time()
     with contextlib.ExitStack() as stack:
         stack.enter_context(embedding_server())
         stack.enter_context(rerank_server())
         stack.enter_context(kiwix_server())
+        if not library_ready():
+            return
         if args.full:
             stack.enter_context(llm_server())
         for case in cases:
             question, expected = case["pergunta"], case["esperado"]
-            chunks = retrieve(question, args.limit)["chunks"]
+            r = retrieve(question, args.limit)
+            chunks = r["chunks"]
             if expected:
                 pos = next((i for i, c in enumerate(chunks, 1) if any(matches(e, c) for e in expected)), None)
                 status, detail = ("ok", f"recuperou na posição {pos}") if pos else ("falha", "não recuperou")
@@ -1984,15 +2388,20 @@ def cmd_eval(args):
                     detail += "; o modelo respondeu" if found else "; o modelo disse que não achou"
             count[status] += 1
             console.print(marks[status], Text(question), Text(f"— {detail}", style="dim"))
+            if args.verbose:  # to set the thresholds of another model
+                scores = ", ".join(f"{c['score']:.3f}{'*' * any(matches(e, c) for e in expected)}"
+                                   for c in r["docs"] + r["zim"] if "score" in c)
+                console.print(f"    cos documentos {r['cos_docs']:.3f}, ZIM {r['cos_zim']:.3f}; notas do reranker "
+                              f"(* = trecho esperado): {scores or 'nenhum candidato'}", style="dim", markup=False)
     summary = f"\n{count['ok']} ok, {count['falha']} falhas"
     if count["?"]:
         summary += f", {count['?']} dependem do modelo (rode com --full)"
-    console.print(summary + f" de {len(cases)} perguntas.")
+    console.print(summary + f" de {len(cases)} perguntas, em {time.time() - t0:.0f} s.")
 
 
 def cmd_bench(args):
     t0 = time.time()
-    with llm_server(args.ctx, args.ngl, reuse=False):
+    with local_llm_server(args.ctx, args.ngl, reuse=False):
         print(f"Modelo carregado em {time.time() - t0:.1f} s")
         generation, prompt = [], []
         for i in range(args.rounds):
@@ -2094,6 +2503,30 @@ def download_zims(stack=None):
     added = [name for name in zim_files() if name not in before]
     if added:
         take_new_zims(added, before, stack)
+
+
+def change_models(running=True):
+    """/models and the models command: where each model runs now, then the installer's menu to change it (and
+    download the ones that will run on this PC). The change takes effect the next time Alexandria opens, which
+    starts the servers it needs."""
+    instalar.ALWAYS_ASK = True  # the installer's menus answer by themselves when not in a terminal
+    try:
+        changed = instalar.change_models()
+    except (EOFError, KeyboardInterrupt):
+        console.print("\nNada mudou.", style="dim")
+        return
+    except instalar.CorruptDownload:
+        console.print("O arquivo veio corrompido ou diferente do esperado e foi descartado. Tente de novo.",
+                      style="yellow")
+        return
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+        console.print(f"Falha de rede ({error}). Tente de novo: o download continua de onde parou.", style="yellow")
+        return
+    if not changed:
+        console.print("Nada mudou.", style="dim")
+    else:
+        console.print("Pronto. Os novos modelos valem a partir da próxima vez que o Alexandria abrir"
+                      + (": feche com /exit e abra de novo." if running else "."))
 
 
 def read_wishes():
@@ -2433,16 +2866,24 @@ def main():
     wishes.add_argument("text", nargs="*", help="what to add (\"O Capital, de Karl Marx\"), or remove N")
     wishes.set_defaults(func=lambda args: wish(" ".join(args.text)))
 
+    models = sub.add_parser("models", aliases=["modelos"],
+                            help="shows where each model runs and changes it: on this PC or by API (OpenRouter, "
+                                 "OpenAI, Gemini, Claude, Groq, Ollama, another server...); the same as /models")
+    models.set_defaults(func=lambda args: change_models(running=False))
+
     # Developer commands: without help=, argparse leaves them out of the main help (they are in the epilog).
     evaluate = sub.add_parser("eval", aliases=["avaliar"], description="Measures the search with the questions "
                               "in avaliacao.json, which only fit the author's documents and the Stack Overflow ZIM.")
     evaluate.add_argument("--full", "--completo", action="store_true",
                           help="also generates the answers and checks the citations (~8 min)")
+    evaluate.add_argument("--verbose", action="store_true",
+                          help="also shows the similarities and the reranker's scores, to set the thresholds")
     limit_option(evaluate, LIMIT)
     evaluate.set_defaults(func=cmd_eval)
 
     bench = sub.add_parser("bench", aliases=["medir"], description="Starts the llama-server on its own and "
-                           "measures tokens/s. Close the interactive mode first.")
+                           "measures tokens/s of the language model on this PC (also when the answers use one by "
+                           "API). Close the interactive mode first.")
     bench.add_argument("--tokens", type=int, default=200, metavar="N", help="tokens generated per round (default 200)")
     bench.add_argument("--rounds", "--rodadas", type=int, default=3, metavar="N", help="rounds (default 3)")
     bench.add_argument("--ctx", type=int, default=4096, metavar="N", help="context size (default 4096)")
@@ -2455,7 +2896,10 @@ def main():
     args = parser.parse_args(argv)
     if DB.exists() and not getattr(args, "rebuild", False):
         open_index().close()  # an index of an older version is updated now, before anything else is on screen
-    args.func(args)
+    try:
+        args.func(args)
+    except ApiError as error:
+        sys.exit(str(error))
 
 
 if __name__ == "__main__":
