@@ -2,7 +2,7 @@
 
 *[English](README.md)*
 
-Biblioteca offline com IA local. Responde perguntas sobre os seus documentos (PDF, EPUB, DOCX, TXT, Markdown e HTML) e sobre a cópia offline de um site, como a Wikipédia, citando a fonte e a página ou o capítulo. Protótipo em Python, só linha de comando, para Windows (testado com Python 3.13). Os próximos passos estão no [roteiro](ROADMAP.md) (em inglês).
+Biblioteca offline com IA local. Responde perguntas sobre os seus documentos (PDF, EPUB, DOCX, TXT, Markdown e HTML), sobre páginas da web que você guardou e sobre cópias offline de sites, como a Wikipédia, citando a fonte e a página ou o capítulo. Protótipo em Python, só linha de comando, para Windows (testado com Python 3.13). Os próximos passos estão no [roteiro](ROADMAP.md) (em inglês).
 
 ## Instalação
 
@@ -17,7 +17,7 @@ O instalador mostra e instala os pacotes Python que faltam. Depois baixa e confe
 - os modelos: o de linguagem, que você escolhe conforme a sua GPU (ou um `.gguf` que você mesmo baixou: escolha "Usar um modelo seu" e coloque o arquivo em `recursos/`), mais o de embeddings e o de reranking;
 - um ZIM, a cópia offline de um site: um dos mais populares em português (Wikipédia, Wikcionário, Projeto Gutenberg, Stack Overflow...), qualquer outro do catálogo do Kiwix, um `.zim` que você mesmo baixou para `recursos/`, ou nenhum.
 
-Antes de baixar, ele mostra quanto espaço os downloads ocupam e quanto vai sobrar no disco. Se o download for interrompido, rodar de novo continua de onde parou. Para trocar de modelo ou de ZIM, rode o instalador outra vez.
+Antes de baixar, ele mostra quanto espaço os downloads ocupam e quanto vai sobrar no disco. Se o download for interrompido, rodar de novo continua de onde parou. Para trocar de modelo, rode o instalador outra vez; para baixar mais ZIMs, use `/download` dentro do Alexandria.
 
 Depois, coloque seus documentos na pasta `biblioteca`, ao lado do `Alexandria.bat` (pode usar subpastas), ou arraste arquivos e pastas para o `Alexandria.bat`. Os documentos novos e os alterados entram na busca sozinhos quando o Alexandria abre. Quem usava uma versão anterior não precisa fazer nada: os documentos de `recursos/pdfs` vão para lá sozinhos.
 
@@ -31,10 +31,13 @@ python alexandria.py import               # prepara para a busca os documentos d
 python alexandria.py import "livro.epub"  # copia um documento, ou uma pasta deles, para a biblioteca e importa
 python alexandria.py ask "pergunta"       # uma pergunta só, com as fontes no fim
 python alexandria.py search "consulta"    # trechos mais próximos, sem o modelo
-python alexandria.py zim "termo"          # busca no ZIM: título + trecho
+python alexandria.py zim "termo"          # busca nos ZIMs ligados: título + trecho
+python alexandria.py download             # baixa ZIMs do catálogo do Kiwix (o mesmo que /download)
+python alexandria.py save "endereço"      # guarda uma página da web na biblioteca (o mesmo que /save)
+python alexandria.py wish                 # mostra a lista de desejos; com um texto, anota mais um
 ```
 
-Os comandos e a ajuda estão em inglês, e cada comando também aceita o nome em português: `iniciar`, `importar`, `perguntar`, `buscar`, `avaliar` e `medir`, além de `--limite`, `--completo` e as outras opções antigas. `python alexandria.py -h` lista os comandos, e `python alexandria.py ask -h` explica as opções de um deles.
+Os comandos e a ajuda estão em inglês, e cada comando também aceita o nome em português: `iniciar`, `importar`, `perguntar`, `buscar`, `baixar`, `salvar`, `desejo`, `avaliar` e `medir`, além de `--limite`, `--completo` e as outras opções antigas. `python alexandria.py -h` lista os comandos, e `python alexandria.py ask -h` explica as opções de um deles.
 
 A busca junta palavras-chave e embeddings; depois um modelo de reranking lê os 8 melhores candidatos e só os 4 que ele aprovar vão para o modelo de linguagem. O índice guarda só os primeiros 512 dos 1024 números de cada vetor (o modelo foi treinado para isso), em 8 bits: 512 bytes por trecho em vez de 4 KB, e os vetores ficam na memória entre uma pergunta e outra. Um índice feito por uma versão anterior é convertido na primeira vez que abre, sem importar de novo. Perguntas como "lei 15" ou "capítulo IV" também buscam a frase exata, que só passa na frente no livro de que a pergunta trata.
 
@@ -44,11 +47,17 @@ As respostas citam as fontes por número, como `[2]`, e terminam com a lista "Fo
 
 O título e o autor vêm das propriedades do próprio documento (PDF, EPUB, Word ou HTML); valores que não dizem nada, como "Microsoft Word - doc1", um nome de usuário ou o site de onde o arquivo veio, são ignorados, e a citação usa o nome do arquivo. A página impressa de um PDF vem da numeração de páginas dele ou, se ele não tiver, dos números no cabeçalho e no rodapé, que só valem quando as páginas vizinhas concordam; senão, a citação usa a página do PDF.
 
-No modo interativo, `/help` lista os comandos, `/source N` mostra o texto da fonte N da última resposta, `/search` lista os trechos mais próximos e `/exit` encerra. `/library` numera seus documentos e o ZIM; `/off 2` tira o item 2 das respostas e `/on 2` traz de volta (também valem um intervalo como `1-3`, uma pasta ou parte do nome, e `/on all` liga tudo). A escolha fica salva para a próxima vez. `/ajuda`, `/trecho`, `/busca`, `/biblioteca`, `/desligar`, `/ligar` e `/sair` também funcionam.
+No modo interativo, `/help` lista os comandos, `/source N` mostra o texto da fonte N da última resposta, `/search` lista os trechos mais próximos e `/exit` encerra. `/library` numera seus documentos e os ZIMs; `/off 2` tira o item 2 das respostas e `/on 2` traz de volta (também valem um intervalo como `1-3`, uma pasta ou parte do nome, e `/on all` liga tudo). A escolha fica salva para a próxima vez. `/ajuda`, `/trecho`, `/busca`, `/biblioteca`, `/desligar`, `/ligar`, `/baixar`, `/salvar`, `/desejo` e `/sair` também funcionam.
+
+**Acervos offline (ZIM).** Os ZIMs ficam em `recursos/`, e a busca consulta todos os ligados ao mesmo tempo. `/download` mostra os mais populares em português, busca qualquer outro no catálogo do Kiwix ou usa um `.zim` que você mesmo baixou; o ZIM novo entra na busca na hora, e um download interrompido continua de onde parou. Quando sai uma versão nova de um ZIM que você tem, o menu avisa ("há versão mais nova"): a nova entra no lugar da antiga, ligada ou desligada como ela, e o Alexandria oferece apagar a antiga.
+
+**Páginas da web.** `/save endereço` guarda uma página na pasta `biblioteca/web` só com o texto (títulos, parágrafos, listas, tabelas e código), num HTML limpo que também abre no navegador; as respostas a citam pelo título, e pelo autor quando a página informa. Um link para um PDF, EPUB ou DOCX guarda o próprio documento, e salvar o mesmo endereço de novo atualiza o arquivo. A página entra na busca na próxima vez que o Alexandria abrir.
+
+**Lista de desejos.** `/wish` guarda o que você quer encontrar e baixar depois. Logo depois de um "não achei", `/wish` sozinho anota a pergunta; `/wish O Capital, de Karl Marx` anota qualquer coisa, e `/wish remove 2` risca o item 2. A lista aparece no `/download` e fica em `dados/desejos.txt`.
 
 ### Para usuários avançados
 
-- `dados/config.json` guarda as escolhas do instalador: `modelo` (um `.gguf` em `recursos/`), `zim` (um `.zim` em `recursos/`, ou `null` para nenhum) e `gpu`; `desligados` lista o que foi desligado com `/off`. Um ajuste ali é manual: `contexto_busca` (padrão 4096) é o contexto dos servidores de embeddings e de reranking. Cada 4096 a mais custa cerca de 1 GB de memória de vídeo para os dois juntos. Diminua se o modelo de linguagem não couber na memória de vídeo; abaixo de 4096, os trechos mais longos podem não caber e a busca pode falhar.
+- `dados/config.json` guarda as escolhas do instalador: `modelo` (um `.gguf` em `recursos/`) e `gpu`; `desligados` lista os documentos e os ZIMs (pelo nome do arquivo) desligados com `/off`. A chave `zim` das versões anteriores, que escolhia um ZIM só, é convertida sozinha: os outros ZIMs de `recursos/` começam desligados. Um ajuste ali é manual: `contexto_busca` (padrão 4096) é o contexto dos servidores de embeddings e de reranking. Cada 4096 a mais custa cerca de 1 GB de memória de vídeo para os dois juntos. Diminua se o modelo de linguagem não couber na memória de vídeo; abaixo de 4096, os trechos mais longos podem não caber e a busca pode falhar.
 - `search` mostra os trechos encontrados e a similaridade de cada um, sem o modelo de linguagem; `ask --verbose` também mostra as similaridades, os trechos e a resposta bruta.
 - `import --rebuild` lê todos os documentos de novo, do zero.
 - `logs/` guarda o registro de cada servidor e o `respostas.log`, com cada resposta do modelo (pergunta, trechos enviados e texto bruto), para investigar respostas estranhas.
@@ -71,4 +80,5 @@ python alexandria.py bench                # mede tokens/s (--ngl 0 usa só a CPU
 - Um PDF sem marcadores não tem capítulos nas citações, e a introdução dele conta como texto normal.
 - EPUBs protegidos por DRM não podem ser lidos.
 - O modelo pode errar ao resumir: confira a fonte citada.
-- Um ZIM por vez. A busca foi ajustada e avaliada com o ZIM do Stack Overflow e conferida com um ZIM pequeno da Wikipédia (artigos de química); a Wikipédia completa ainda não foi medida.
+- A busca foi ajustada e avaliada com o ZIM do Stack Overflow e conferida com um ZIM pequeno da Wikipédia (artigos de química), sozinhos e juntos; a Wikipédia completa ainda não foi medida.
+- Páginas salvas com `/save` guardam só o texto, sem imagens. Páginas que montam o texto com JavaScript ou pedem login não dão para salvar assim: salve-as pelo navegador (Ctrl+S, "somente HTML") na pasta `biblioteca`.

@@ -4,10 +4,12 @@ Code is in English; everything the user sees (messages, help, the model prompt) 
 because the library, the users and the answers are Brazilian Portuguese.
 """
 import argparse
+import concurrent.futures
 import contextlib
 import filecmp
 import functools
 import html
+import http.client
 import json
 import posixpath
 import re
@@ -32,6 +34,7 @@ import win32api
 import win32con
 import win32job
 from bs4 import BeautifulSoup
+from bs4.element import NavigableString, PreformattedString
 from rich.console import Console, Group
 from rich.live import Live
 from rich.markdown import Markdown
@@ -39,6 +42,8 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.spinner import Spinner
 from rich.text import Text
+
+import instalar  # standard library only: the ZIM menu, the Kiwix catalog and downloads, shared with the installer
 
 ROOT = Path(__file__).resolve().parent
 RESOURCES = ROOT / "recursos"
@@ -50,8 +55,10 @@ FORMATS = {".pdf", ".epub", ".docx", ".txt", ".md", ".markdown", ".html", ".htm"
 FORMAT_NAMES = "PDF, EPUB, DOCX, TXT, Markdown, HTML"
 # What reading a damaged or protected document raises.
 READ_ERRORS = (RuntimeError, ValueError, OSError, KeyError, zipfile.BadZipFile, ET.ParseError)
+WEB = LIBRARY / "web"  # web pages saved with /save
 DB = ROOT / "dados" / "indice.sqlite"
 HISTORY = ROOT / "dados" / "historico.txt"
+WISHES = ROOT / "dados" / "desejos.txt"  # the wish list, one item per line
 ANSWERS_LOG = LOGS / "respostas.log"
 EVAL_FILE = ROOT / "avaliacao.json"
 LLAMA_SERVER = ROOT / "bin" / "llama" / "llama-server.exe"
@@ -59,23 +66,21 @@ KIWIX_SERVE = ROOT / "bin" / "kiwix" / "kiwix-serve.exe"
 KIWIX_MANAGE = ROOT / "bin" / "kiwix" / "kiwix-manage.exe"
 KIWIX_LIB = ROOT / "dados" / "kiwix-library.xml"
 TESSDATA = ROOT / "bin" / "tessdata"
-# Choices made by instalar.py (model, ZIM, GPU). Without the file: default model and newest ZIM in recursos/.
+# Choices made by instalar.py (model, GPU). Without the file: default model.
 CONFIG_FILE = ROOT / "dados" / "config.json"
 CONFIG = json.loads(CONFIG_FILE.read_text(encoding="utf-8")) if CONFIG_FILE.exists() else {}
 MODEL = RESOURCES / CONFIG.get("modelo", "Qwen3.5-4B-Q4_K_M.gguf")
 EMBEDDING_MODEL = RESOURCES / "Qwen3-Embedding-0.6B-Q8_0.gguf"
 RERANK_MODEL = RESOURCES / "qwen3-reranker-0.6b-q8_0.gguf"
-if "zim" in CONFIG:  # null: the user chose no ZIM in the installer
-    ZIM = RESOURCES / CONFIG["zim"] if CONFIG["zim"] else None
-else:
-    ZIM = max(RESOURCES.glob("*.zim"), default=None)
+# The offline collections are the .zim files in recursos (zim_files()): each one joins the answers unless it is
+# turned off.
 GPU_LAYERS = 99 if CONFIG.get("gpu", True) else 0
 # Context of the embedding and reranking servers (shared by their 4 slots); manual setting in config.json.
 # Each server costs ~0.5 GB of VRAM per 4096 tokens; 4096 leaves room for a 9B language model.
 # Below 4096 the longest chunks may not fit in a slot.
 SEARCH_CTX = int(CONFIG.get("contexto_busca", 4096))
-# Documents and ZIMs turned off with /off (names as /library lists them): they stay in the index, but the answers
-# leave them out.
+# Documents and ZIMs turned off with /off (documents by their name in biblioteca, ZIMs by file name): they stay in
+# the index and in recursos, but the answers leave them out.
 OFF = set(CONFIG.get("desligados", []))
 PORT_LLM = 18080
 PORT_KIWIX = 18081
@@ -168,22 +173,70 @@ FINISH_NOTES = {"length": "(resposta cortada pelo limite de tokens)",
                 "loop": "(o modelo começou a repetir a mesma linha; a resposta foi interrompida)"}
 
 HELP = """[bold]Commands[/]
-  [cyan]a question[/]                 answers from your documents and the ZIM, citing sources
+  [cyan]a question[/]                 answers from your documents and ZIMs, citing sources
   [cyan]/source N[/]    [dim]/trecho N[/]     shows the text of source N of the last answer
   [cyan]/search text[/] [dim]/busca texto[/]  lists the closest passages, without the model
-  [cyan]/zim term[/]    [dim]/zim termo[/]    searches articles in the ZIM
-  [cyan]/library[/]     [dim]/biblioteca[/]   lists your documents and the ZIM, numbered, and which ones are on
+  [cyan]/zim term[/]    [dim]/zim termo[/]    searches articles in the ZIMs
+  [cyan]/library[/]     [dim]/biblioteca[/]   lists your documents and ZIMs, numbered, and which ones are on
   [cyan]/off N[/]       [dim]/desligar N[/]   leaves items out of the answers ("2 5", "1-3", a folder, part of a name)
   [cyan]/on N[/]        [dim]/ligar N[/]      brings them back; "/on all" turns everything on
+  [cyan]/download[/]    [dim]/baixar[/]       downloads offline collections (ZIMs): Wikipedia, dictionaries, books...
+  [cyan]/save URL[/]    [dim]/salvar URL[/]   saves a web page in the biblioteca folder
+  [cyan]/wish[/]        [dim]/desejo[/]       your wish list, of books and ZIMs to get later: "/wish text" adds,
+                             "/wish remove N" crosses out; right after a "not found", saves the question
   [cyan]/help[/]        [dim]/ajuda[/]        shows this list
   [cyan]/exit[/]        [dim]/sair[/]         quits and stops the servers (or Ctrl+D)
 Ctrl+C stops an answer in progress; ↑↓ browse the history.
 The Portuguese names, in gray, also work."""
-COMMANDS = ["/help", "/search ", "/source ", "/zim ", "/library", "/on ", "/off ", "/exit"]
+COMMANDS = ["/help", "/search ", "/source ", "/zim ", "/library", "/on ", "/off ", "/download", "/save ", "/wish",
+            "/exit"]
 # The interactive commands are in English; their Portuguese names still work.
 COMMAND_ALIASES = {"/ajuda": "/help", "/trecho": "/source", "/busca": "/search", "/buscar": "/search",
                    "/sair": "/exit", "/quit": "/exit", "/biblioteca": "/library", "/ligar": "/on",
-                   "/desligar": "/off"}
+                   "/desligar": "/off", "/baixar": "/download", "/salvar": "/save", "/desejo": "/wish",
+                   "/desejos": "/wish", "/wishlist": "/wish"}
+# Words that cross items out of the wish list: "/wish remove 2", "/desejo riscar 2".
+WISH_REMOVE = {"remove", "done", "riscar", "tirar", "apagar"}
+
+# /save: web pages are kept as clean HTML with only these tags, and no attributes but a link's address. The file
+# opens in any browser and the import reads it like any HTML.
+PAGE_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "div", "section", "figure", "details", "summary", "ul", "ol",
+             "li", "dl", "dt", "dd", "table", "caption", "thead", "tbody", "tfoot", "tr", "th", "td", "pre", "code",
+             "blockquote", "em", "strong", "b", "i", "u", "s", "a", "br", "hr", "sub", "sup", "figcaption", "q",
+             "cite", "abbr", "small", "kbd", "mark", "del", "ins"}
+INLINE_TAGS = {"span", "font", "label", "time", "data", "var", "samp", "bdi", "bdo", "nobr", "tt", "big"}
+# Parts of a page that are not its text: menus, headers, forms, ads...
+PAGE_JUNK = ["script", "style", "noscript", "template", "nav", "header", "footer", "aside", "form", "button",
+             "iframe", "svg", "canvas", "video", "audio", "object", "embed", "select", "input", "textarea",
+             "dialog", "menu"]
+JUNK_ROLES = {"navigation", "banner", "contentinfo", "complementary", "search", "dialog", "alert", "menu",
+              "menubar", "toolbar"}
+# Class names of the same kind; "noprint" marks what Wikipedia leaves out when printing (edit links, navboxes).
+JUNK_CLASS = re.compile(r"(noprint|mw-editsection|navbox\w*|sidebar\w*|cookie\w*|banner\w*|breadcrumbs?|share\w*|"
+                        r"social\w*|newsletter\w*|ads?|advert\w*|promo\w*|related\w*|comments?|skip-?link\w*|"
+                        r"visually-?hidden|sr-only)", re.I)
+PERMALINK = "¶§#🔗 "  # what a link to its own heading shows
+# Documents /save keeps as they come, by their type on the web.
+DOCUMENT_TYPES = {"application/pdf": ".pdf", "application/epub+zip": ".epub", "text/plain": ".txt",
+                  "text/markdown": ".md",
+                  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx"}
+PAGE_LIMIT = 100 * 2**20  # largest page or document /save downloads
+WEB_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; Alexandria offline library)",
+               "Accept": "text/html,application/xhtml+xml,*/*;q=0.8", "Accept-Language": "pt-BR,pt;q=0.9,en;q=0.5"}
+MIN_PAGE_WORDS = 50  # fewer than that: the page builds its text with JavaScript, or asks for a login
+SAVED_PAGE = """<!DOCTYPE html>
+<html{lang}>
+<head>
+<meta charset="utf-8">
+<title>{title}</title>{author}
+<meta name="alexandria-url" content="{url}">
+<meta name="alexandria-saved" content="{date}">
+</head>
+<body>
+{body}
+</body>
+</html>
+"""
 
 # Portuguese (plus a few English) function words, used to classify pages and to pick search keywords.
 COMMON_WORDS = set("a o e de da do que em um uma os as para com não no na se por the of and to".split())
@@ -338,24 +391,61 @@ def rerank_server():
     return server_process(cmd, PORT_RERANK, "llama-rerank", f"{URL_RERANK}/health")
 
 
+def zim_files():
+    """The offline collections: ZIMs in recursos, only the newest version of each, as {file name: path}."""
+    return {name: RESOURCES / name for name in instalar.downloaded_zims().values()}
+
+
 def create_kiwix_library():
-    """The ZIM declares the languages 'eng,por' and kiwix-serve refuses to search like that; the local library
-    declares only 'por'."""
+    """Writes the kiwix library with every ZIM in recursos, on or off (/on then needs no restart). A ZIM that
+    kiwix can't open is left out, and the user is told. Some ZIMs declare several languages ('eng,por') and
+    kiwix-serve refuses to search like that, so the library declares only 'por'. The file is replaced at once:
+    a running kiwix-serve watches it and reloads it. Returns False when no ZIM opened."""
     KIWIX_LIB.parent.mkdir(exist_ok=True)
-    KIWIX_LIB.unlink(missing_ok=True)
-    subprocess.run([str(KIWIX_MANAGE), str(KIWIX_LIB), "add", str(ZIM)], check=True, capture_output=True)
-    xml = KIWIX_LIB.read_text(encoding="utf-8")
-    KIWIX_LIB.write_text(re.sub(r'language="[^"]*"', 'language="por"', xml), encoding="utf-8")
+    temp = KIWIX_LIB.with_name("kiwix-library.tmp.xml")
+    temp.unlink(missing_ok=True)
+    for name, path in zim_files().items():
+        if subprocess.run([str(KIWIX_MANAGE), str(temp), "add", str(path)], capture_output=True).returncode:
+            console.print(Text(f"Não consegui abrir {name}: o arquivo parece incompleto ou danificado; ficou fora da "
+                               "busca.", style="yellow"))
+    zim_books.cache_clear()
+    if not temp.exists():
+        KIWIX_LIB.unlink(missing_ok=True)
+        return False
+    xml = temp.read_text(encoding="utf-8")
+    temp.write_text(re.sub(r'language="[^"]*"', 'language="por"', xml), encoding="utf-8")
+    temp.replace(KIWIX_LIB)
+    return True
 
 
 def kiwix_server():
-    """Without a ZIM installed, Alexandria works with the documents only."""
-    if ZIM is None:
+    """Serves the ZIMs. Without one, Alexandria works with the documents only."""
+    if zim_files():
+        require(KIWIX_SERVE, KIWIX_MANAGE)
+    if not create_kiwix_library():
         return contextlib.nullcontext()
-    require(KIWIX_SERVE, KIWIX_MANAGE, ZIM)
-    create_kiwix_library()
-    cmd = [str(KIWIX_SERVE), "--address", "127.0.0.1", "--port", str(PORT_KIWIX), "--library", str(KIWIX_LIB)]
+    cmd = [str(KIWIX_SERVE), "--address", "127.0.0.1", "--port", str(PORT_KIWIX), "--monitorLibrary",
+           "--library", str(KIWIX_LIB)]
     return server_process(cmd, PORT_KIWIX, "kiwix-serve", f"{URL_KIWIX}/catalog/v2/entries", timeout=60)
+
+
+@functools.cache
+def zim_books():
+    """ZIMs in the kiwix library, as {file name: {"id", "title"}}. The title ("Stack Overflow em Português",
+    "Wikipédia"...) tells the model where each chunk comes from."""
+    with contextlib.suppress(OSError, ET.ParseError):
+        return {Path(b.get("path")).name: {"id": b.get("id"), "title": b.get("title") or Path(b.get("path")).stem}
+                for b in ET.parse(KIWIX_LIB).getroot().iter("book")}
+    return {}
+
+
+def zim_title(name):
+    return zim_books().get(name, {}).get("title") or Path(name).stem
+
+
+def active_zims():
+    """ZIMs the answers use: the ones kiwix serves, minus the ones turned off."""
+    return {name: book for name, book in zim_books().items() if name not in OFF}
 
 
 def embeddings(texts):
@@ -1000,21 +1090,28 @@ def indexed_documents():
     return sorted(names, key=lambda n: (posixpath.dirname(n) != "", posixpath.dirname(n).lower(), n.lower()))
 
 
+def zim_items():
+    """The ZIMs as {file name: what the user reads}, by title; two ZIMs with the same title ("Wikipédia") also show
+    their file name."""
+    titles = {name: book["title"] for name, book in zim_books().items()}
+    repeated = {t for t in titles.values() if list(titles.values()).count(t) > 1}
+    return {name: f"{t} ({Path(name).stem})" if t in repeated else t
+            for name, t in sorted(titles.items(), key=lambda item: (item[1].lower(), item[0]))}
+
+
 def library_items():
-    """What /on and /off can turn off, as {name: what the user reads}: the documents, then the ZIM."""
-    items = {name: name for name in indexed_documents()}
-    if ZIM:
-        items[ZIM.name] = zim_title()
-    return items
+    """What /on and /off can turn off, as {name: what the user reads}: the documents, then the ZIMs."""
+    return {**{name: name for name in indexed_documents()}, **zim_items()}
 
 
 def show_library():
-    """/library: the documents and the ZIM, numbered for /on and /off, with a ✓ on the ones the answers use."""
+    """/library: the documents and the ZIMs, numbered for /on and /off, with a ✓ on the ones the answers use."""
     items = library_items()
     if not items:
         console.print(library_summary())
         return
-    docs = [n for n in items if ZIM is None or n != ZIM.name]
+    zims = zim_items()
+    docs = [n for n in items if n not in zims]
     width = len(str(len(items)))
 
     def line(n, name, shown, indent=""):
@@ -1030,11 +1127,12 @@ def show_library():
             folder = posixpath.dirname(name)
             console.print(Text(f"  {folder}/", style="bold"))
         line(n, name, posixpath.basename(name), "  " * bool(folder))
-    if ZIM:
-        console.print("[bold]Acervo offline[/]")
-        line(len(items), ZIM.name, items[ZIM.name])
+    if zims:
+        console.print(f"[bold]Acervos offline[/] [dim]({sum(n not in OFF for n in zims)} de {len(zims)} na busca)[/]")
+    for n, name in enumerate(zims, len(docs) + 1):
+        line(n, name, zims[name])
     console.print("/off 2 tira o item 2 das respostas; /on 2 traz de volta. Vale também \"1-3\", uma pasta ou parte "
-                  "do nome.", style="dim")
+                  "do nome. /download baixa mais acervos.", style="dim")
 
 
 def pick_items(arg, items):
@@ -1066,8 +1164,15 @@ def pick_items(arg, items):
     return [], f"Mais de um item tem \"{arg}\" no nome ({shown}): use o número de /library."
 
 
+def save_off():
+    """Saves the items turned off in config.json, for the next time."""
+    config = instalar.load_config()
+    config["desligados"] = sorted(OFF)
+    instalar.save_config(config)
+
+
 def switch(arg, on):
-    """/on and /off: puts documents or the ZIM back in the answers or leaves them out, and saves the choice in
+    """/on and /off: puts documents or ZIMs back in the answers or leaves them out, and saves the choice in
     config.json for the next time."""
     items = library_items()
     if not items:
@@ -1082,11 +1187,8 @@ def switch(arg, on):
         OFF.difference_update(names)
     else:
         OFF.update(names)
-    OFF.intersection_update(items)  # forgets documents that left the library
-    config = json.loads(CONFIG_FILE.read_text(encoding="utf-8")) if CONFIG_FILE.exists() else {}
-    config["desligados"] = sorted(OFF)
-    CONFIG_FILE.parent.mkdir(exist_ok=True)
-    CONFIG_FILE.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+    OFF.intersection_update(items)  # forgets documents and ZIMs that left the library
+    save_off()
     verb = "ligado" if on else "desligado"
     if not changed:
         console.print(f"Nada mudou: já estava{'m' * (len(names) > 1)} {verb}{'s' * (len(names) > 1)}.", style="dim")
@@ -1244,9 +1346,10 @@ def doc_cosines(vectors, q):
     return cos * vectors["inverse"]
 
 
-def search_kiwix(pattern, limit):
-    """Kiwix search results, without the pages that only list the questions of a tag."""
-    query = urllib.parse.urlencode({"pattern": pattern, "format": "xml", "pageLength": limit * 2})
+def search_kiwix(pattern, limit, book):
+    """Kiwix search results in one ZIM (by its id in the kiwix library), without the pages that only list the
+    questions of a tag."""
+    query = urllib.parse.urlencode({"pattern": pattern, "books.id": book, "format": "xml", "pageLength": limit * 2})
     root = ET.fromstring(http_bytes(f"{URL_KIWIX}/search?{query}"))
     results = []
     for item in root.iter("item"):
@@ -1274,36 +1377,45 @@ def read_article(link):
     return title, texts, bool(posts)
 
 
-@functools.cache
-def zim_title():
-    """Name of the ZIM ("Stack Overflow em Português", "Wikipédia"...), from the kiwix library, so the model knows
-    where each chunk comes from."""
-    with contextlib.suppress(OSError, ET.ParseError, AttributeError):
-        return ET.parse(KIWIX_LIB).getroot().find("book").get("title") or ZIM.stem
-    return ZIM.stem
+def search_zims(pattern, limit, books):
+    """Kiwix search in each of the ZIMs at the same time, as [(book, results)]. A ZIM kiwix doesn't serve yet (it
+    reloads its library a moment after a download) gives no results."""
+    def search(book):
+        try:
+            return search_kiwix(pattern, limit, book["id"])
+        except urllib.error.HTTPError:
+            return []
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        return list(zip(books, pool.map(search, books)))
 
 
 def search_zim(question, q, limit):
-    """Searches kiwix, splits the best articles into chunks and sorts them by similarity to the question."""
+    """Searches the ZIMs that are on, all at the same time, splits the best articles into chunks and sorts them by
+    similarity to the question."""
     terms = keywords(question)
-    articles = search_kiwix(" ".join(terms), ZIM_ARTICLES) if terms and ZIM and ZIM.name not in OFF else []
-    candidates = []
-    for article in articles:
-        title, posts, qa = read_article(article["link"])
+    books = list(active_zims().values()) if terms else []
+    found = [(book, article) for book, articles in search_zims(" ".join(terms), ZIM_ARTICLES, books)
+             for article in articles]
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        pages = list(pool.map(lambda f: read_article(f[1]["link"]), found))
+    by_zim = {}
+    for (book, article), (title, posts, qa) in zip(found, pages):
         title = title or article["title"]
         for n, post in enumerate(posts):
             kind = f"{'Pergunta' if n == 0 else 'Resposta'}: " if qa else ""
             for c in split_chunks(post, normalize=False):
-                candidates.append({"source": "zim", "file": title, "link": article["link"], "exact": False,
-                                   "qa": qa, "text": f"{title}\n{kind}{c}"})
-    if not candidates:
+                by_zim.setdefault(book["id"], []).append(
+                    {"source": "zim", "zim": book["title"], "file": title, "link": article["link"], "exact": False,
+                     "qa": qa, "text": f"{title}\n{kind}{c}"})
+    if not by_zim:
         return [], 0.0
 
-    # Keyword pre-selection: each embedding costs ~0.25 s on a mid-range GPU.
+    # Keyword pre-selection: each embedding costs ~0.25 s on a mid-range GPU. The ZIMs share the ZIM_CHUNKS.
     def points(c):
         text = strip_accents(c["text"].lower())
         return sum(strip_accents(t) in text for t in terms)
-    candidates = sorted(candidates, key=points, reverse=True)[:ZIM_CHUNKS]
+    share = max(3, -(-ZIM_CHUNKS // len(books)))
+    candidates = [c for chunks in by_zim.values() for c in sorted(chunks, key=points, reverse=True)[:share]]
     for c, s in zip(candidates, embeddings([c["text"] for c in candidates]) @ q):
         c["cos"] = float(s)
     candidates.sort(key=lambda c: c["cos"], reverse=True)
@@ -1354,7 +1466,7 @@ def label(c):
     """How a source is cited: 'O Príncipe (Niccolò Machiavelli), Capítulo XVII, p. 97', 'livro.epub, Capítulo 3'
     or the ZIM article. The page is the one printed in the book when it is known, else the PDF page."""
     if c["source"] == "zim":
-        return f"{zim_title()}: {c['file']}"
+        return f"{c['zim']}: {c['file']}"
     page = c.get("printed") or c["page"]
     return ", ".join(p for p in (book_name(c), c.get("section"), page and f"p. {page}") if p)
 
@@ -1385,7 +1497,7 @@ def source_name(c):
     """Readable name of the work and chapter, so the model knows where each chunk comes from and whether it is an
     introduction or notes, which may not be the author's."""
     if c["source"] == "zim":
-        return f"{zim_title()}, {'pergunta' if c.get('qa') else 'artigo'} \"{c['file']}\""
+        return f"{c['zim']}, {'pergunta' if c.get('qa') else 'artigo'} \"{c['file']}\""
     if c.get("title"):
         name = c["title"] + (f", de {c['author']}" if c.get("author") else "")
     else:
@@ -1571,19 +1683,25 @@ def show_search(r, chars):
 
 
 def show_zim(term, limit, with_link):
-    if ZIM is None:
-        console.print("Nenhum acervo offline (ZIM) escolhido. Para escolher um, rode o instalador: "
-                      "python instalar.py", style="yellow")
+    """Articles of the ZIMs that are on, by title and snippet; with several ZIMs, under the name of each."""
+    books = list(active_zims().values())
+    if not books:
+        console.print("Nenhum acervo offline (ZIM) ligado. " + (
+            "/library mostra os desligados." if zim_books() else
+            "Para baixar um: /download no modo interativo, ou python alexandria.py download."), style="yellow")
         return
-    results = search_kiwix(term, limit)
+    results = [(book, found) for book, found in search_zims(term, limit, books) if found]
     if not results:
         console.print(Text(f"Nada encontrado para: {term}"))
-    for r in results:
-        console.print(Text(r["title"], style="bold"))
-        console.print(Text(f"  {r['snippet']}"))
-        if with_link:
-            console.print(Text(f"  {article_url(r['link'])}", style="dim"))
-        console.print()
+    for book, found in results:
+        if len(books) > 1:
+            console.print(Text(book["title"], style="bold cyan"))
+        for r in found:
+            console.print(Text(r["title"], style="bold"))
+            console.print(Text(f"  {r['snippet']}"))
+            if with_link:
+                console.print(Text(f"  {article_url(r['link'])}", style="dim"))
+            console.print()
 
 
 def show_chunk(sources, arg):
@@ -1604,10 +1722,11 @@ def show_chunk(sources, arg):
 
 
 def searching_label():
-    """'Buscando nos documentos e em "Wikipédia"…', naming only what the library holds."""
-    places = (["nos documentos"] * any(n not in OFF for n in indexed_documents())
-              + [f"em \"{zim_title()}\""] * bool(ZIM and ZIM.name not in OFF))
-    return f"Buscando {' e '.join(places) or 'na biblioteca'}…"
+    """'Buscando nos documentos e em "Wikipédia"…', naming only what is on; from 3 ZIMs on, only how many."""
+    zims = [f"em \"{book['title']}\"" for book in active_zims().values()]
+    places = ["nos documentos"] * any(n not in OFF for n in indexed_documents())
+    places += zims if len(zims) <= 2 else [f"em {len(zims)} acervos offline"]
+    return f"Buscando {', '.join(places[:-1]) + ' e ' * (len(places) > 1) + ''.join(places[-1:]) or 'na biblioteca'}…"
 
 
 def warn_library():
@@ -1619,9 +1738,9 @@ def warn_library():
         console.print(f"{n} documento{'s' * (n > 1)} novo{'s' * (n > 1)} ou alterado{'s' * (n > 1)} ainda fora da "
                       "busca. Para incluir, abra o modo interativo (python alexandria.py) ou rode: python "
                       "alexandria.py import", style="yellow")
-    elif not library_stats()[0] and ZIM is None:
+    elif not library_stats()[0] and not zim_files():
         console.print(f"A biblioteca está vazia: coloque seus arquivos ({FORMAT_NAMES}) na pasta biblioteca ou "
-                      "escolha um acervo offline no instalador (python instalar.py).", style="yellow")
+                      "baixe um acervo offline (python alexandria.py download).", style="yellow")
 
 
 def ask_question(question, limit, state):
@@ -1629,9 +1748,11 @@ def ask_question(question, limit, state):
     with console.status(searching_label()):
         chunks = retrieve(question, limit)["chunks"]
     state["sources"] = apply_citations("", chunks)[1]
+    state["missing"] = question  # for /wish, until an answer is found
     if not chunks:
         console.print(NOT_FOUND, style="yellow")
         console.print("/search mostra os trechos mais próximos.", style="dim")
+        wish_note()
         off_note()
         return
     with Live(Spinner("dots", Text("Escrevendo…", style="dim")), console=console, refresh_per_second=10) as live:
@@ -1647,8 +1768,10 @@ def ask_question(question, limit, state):
     if finish in FINISH_NOTES:
         console.print(FINISH_NOTES[finish], style="dim")
     if found:
+        state["missing"] = None
         show_sources(sources, cited, with_link=True)
     else:
+        wish_note()
         off_note()
     speed = f" · {timings['predicted_per_second']:.1f} tokens/s" if "predicted_per_second" in timings else ""
     console.print(f"{time.time() - t0:.0f} s{speed}", style="dim")
@@ -1683,6 +1806,16 @@ def run_line(line, state, limit):
         show_search(r, 120)
     elif command == "/zim":
         show_zim(rest, 5, with_link=True)
+    elif command == "/download":
+        download_zims(state["stack"])
+    elif command == "/save" and not rest:
+        console.print(f"Uso: {typed} seguido do endereço da página, por exemplo: {typed} "
+                      "https://pt.wikipedia.org/wiki/Biblioteca_de_Alexandria", style="dim")
+    elif command == "/save":
+        for url in rest.split():
+            save_page(url)
+    elif command == "/wish":
+        wish(rest, state)
     elif command:
         console.print(Text(f"Comando desconhecido: {typed}. /help lista os comandos."))
     else:
@@ -1720,11 +1853,16 @@ def library_summary():
     off = sum(n in OFF for n in indexed_documents()) if OFF and files else 0
     note = f", {plural(off, 'desligado')}" if off else ""
     parts = [f"{plural(files, 'documento')} [dim]({chunks} trechos{note})[/]"] * bool(files)
-    if ZIM:
-        parts.append(f"o acervo \"{escape(zim_title())}\"" + " [dim](desligado)[/]" * (ZIM.name in OFF))
+    zims = zim_items()
+    if len(zims) == 1:
+        name, title = next(iter(zims.items()))
+        parts.append(f"o acervo \"{escape(title)}\"" + " [dim](desligado)[/]" * (name in OFF))
+    elif zims:
+        off = sum(name in OFF for name in zims)
+        parts.append(f"{len(zims)} acervos offline" + f" [dim]({plural(off, 'desligado')})[/]" * bool(off))
     if not parts:
         return (f"[yellow]A biblioteca está vazia. Coloque seus arquivos ({FORMAT_NAMES}) na pasta biblioteca (ou "
-                "arraste-os para o Alexandria.bat) e abra de novo, ou escolha um acervo offline no instalador.[/]")
+                "arraste-os para o Alexandria.bat) e abra de novo, ou baixe um acervo offline com /download.[/]")
     return "Biblioteca: " + " e ".join(parts) + "."
 
 
@@ -1736,7 +1874,7 @@ def cmd_start(args):
                                      ("busca", "embeddings", embedding_server),
                                      ("seleção de trechos", "reranker", rerank_server),
                                      ("modelo de linguagem", MODEL.stem, llm_server)):
-            if server is kiwix_server and ZIM is None:
+            if server is kiwix_server and not zim_files():
                 continue
             t0 = time.time()
             with console.status(f"Carregando {name}…"):
@@ -1745,7 +1883,9 @@ def cmd_start(args):
         if any(library_changes()):  # documents added, changed or removed since the last import
             import_library()
         console.print(f"{library_summary()} Digite uma pergunta ou /help.\n")
-        state = {"sources": []}
+        # sources: of the last answer, for /source; missing: the last question without an answer, for /wish;
+        # stack: the servers, so /download can start kiwix-serve when the first ZIM arrives
+        state = {"sources": [], "missing": None, "stack": stack}
         for line in read_lines():
             try:
                 if not run_line(line, state, args.limit):
@@ -1870,9 +2010,363 @@ def cmd_bench(args):
               f"prompt {statistics.median(prompt):.1f} tok/s")
 
 
+def refresh_zims(stack=None):
+    """After a ZIM arrives: a kiwix-serve that is running reloads its library (it watches the file), and this waits
+    until it serves the new ZIMs; in the interactive mode without one, kiwix-serve starts now."""
+    if responds(f"{URL_KIWIX}/catalog/v2/entries"):
+        create_kiwix_library()
+        deadline = time.time() + 15
+        while not all(responds(f"{URL_KIWIX}/catalog/v2/entry/{b['id']}") for b in zim_books().values()):
+            if time.time() > deadline:
+                console.print("O acervo offline não recarregou sozinho: feche e abra o Alexandria de novo para "
+                              "pesquisar no novo ZIM.", style="yellow")
+                return
+            time.sleep(0.5)
+    elif stack is not None:
+        with console.status("Carregando acervo offline…"):
+            stack.enter_context(kiwix_server())
+    else:
+        create_kiwix_library()  # the next start uses it; meanwhile it gives the titles
+
+
+def take_new_zims(added, before, stack):
+    """Brings the ZIMs that just arrived into the library. A new version of a ZIM replaces the old one, on or off
+    like it, and the user may delete the old file, which no longer counts."""
+    old = [name for name in before if any(instalar.zim_base(name) == instalar.zim_base(new) for new in added)]
+    for name in old:
+        new = next(n for n in added if instalar.zim_base(n) == instalar.zim_base(name))
+        if name in OFF:
+            OFF.add(new)
+        OFF.discard(name)
+    save_off()
+    refresh_zims(stack)
+    for name in added:
+        state = " [dim](desligado, como a versão anterior; /on liga)[/]" if name in OFF else ""
+        console.print(f"[green]✓[/] {escape(zim_title(name))} está na biblioteca{state}.")
+    for name in old:
+        size = instalar.readable((RESOURCES / name).stat().st_size)
+        if instalar.confirm(f"A versão anterior ({name}, {size}) ficou fora da busca. Apagar para liberar espaço?"):
+            try:
+                (RESOURCES / name).unlink()
+            except OSError:
+                console.print(f"Não consegui apagar agora, porque o arquivo está em uso. Apague recursos\\{name} "
+                              "depois de fechar o Alexandria.", style="yellow")
+
+
+def download_zims(stack=None):
+    """/download and the download command: the installer's ZIM menu (the popular ones in Portuguese, a search of
+    the Kiwix catalog or a .zim of one's own), the disk space, then the download, which resumes where it stopped
+    if interrupted. The new ZIM joins the answers at once."""
+    console.print("Acervos offline (ZIM) são cópias de sites como a Wikipédia, do catálogo do Kiwix. Baixar precisa de "
+                  "internet; depois, eles funcionam sem ela.")
+    wishes = read_wishes()
+    if wishes:
+        shown = "; ".join(wishes[:5]) + "…" * (len(wishes) > 5)
+        console.print(Text(f"Na sua lista de desejos (/wish): {shown}", style="dim"))
+    instalar.ALWAYS_ASK = True  # the installer's menus answer by themselves when not in a terminal
+    before = zim_files()
+    downloading = False
+    try:
+        item = instalar.choose_zim(program=True)
+        if item:
+            fits = instalar.show_disk(item["size"])
+            if not fits:
+                console.print("Nada foi baixado: libere espaço no disco ou escolha um ZIM menor.", style="yellow")
+                return
+            if not instalar.confirm(f"Baixar {item['name']} ({instalar.readable(item['size'])}) agora?"):
+                return
+            downloading = True
+            instalar.download(item, RESOURCES / item["file"])
+    except EOFError:
+        return
+    except KeyboardInterrupt:
+        if downloading:
+            console.print("\nDownload pausado. Para continuar de onde parou, escolha o mesmo ZIM em /download.",
+                          style="yellow")
+        return
+    except instalar.CorruptDownload:
+        console.print("O arquivo veio corrompido ou diferente do esperado e foi descartado. Tente de novo.",
+                      style="yellow")
+        return
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+        console.print(f"Falha de rede ({error}). Tente de novo: o download continua de onde parou.", style="yellow")
+        return
+    added = [name for name in zim_files() if name not in before]
+    if added:
+        take_new_zims(added, before, stack)
+
+
+def read_wishes():
+    if not WISHES.exists():
+        return []
+    return [line.strip() for line in WISHES.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def write_wishes(items):
+    WISHES.parent.mkdir(exist_ok=True)
+    WISHES.write_text("".join(f"{item}\n" for item in items), encoding="utf-8")
+
+
+def wish_note():
+    """After "not found": /wish keeps the question."""
+    console.print("/wish anota a pergunta na sua lista de desejos, para lembrar o que procurar e baixar depois.",
+                  style="dim")
+
+
+def wish_numbers(text, count):
+    """The items of "2", "2 5" or "1-3", or None when one of them is not on the list."""
+    picked = set()
+    for token in re.split(r"[\s,;]+", text.strip()):
+        a, _, b = token.partition("-")
+        a, b = sorted((int(a), int(b or a)))
+        if a < 1 or b > count:
+            return None
+        picked.update(range(a, b + 1))
+    return picked
+
+
+def wish(arg, state=None):
+    """/wish: the wish list, of books, ZIMs and subjects to look for and download later. "/wish text" adds an item;
+    right after a "not found", "/wish" alone adds that question; "/wish remove 2" crosses item 2 out."""
+    items = read_wishes()
+    word, _, numbers = arg.strip().partition(" ")
+    if word.lower() in WISH_REMOVE and not numbers.strip():
+        console.print(f"Uso: /wish {word} seguido do número do item na lista.", style="dim")
+    elif word.lower() in WISH_REMOVE and re.fullmatch(r"\d+(-\d+)?([\s,;]+\d+(-\d+)?)*", numbers.strip()):
+        picked = wish_numbers(numbers, len(items))
+        if picked is None:
+            console.print(f"Não há esse item: a lista vai de 1 a {len(items)}." if items else
+                          "A lista de desejos está vazia.", style="yellow")
+            return
+        write_wishes([w for n, w in enumerate(items, 1) if n not in picked])
+        console.print(Text("Riscado: " + "; ".join(w for n, w in enumerate(items, 1) if n in picked)))
+        items = read_wishes()
+    else:
+        text = " ".join(arg.split()) or (state or {}).get("missing")
+        if text and text.lower() in (w.lower() for w in items):
+            console.print(Text(f"Já estava na lista: {text}", style="dim"))
+        elif text:
+            items.append(text)
+            write_wishes(items)
+            console.print(Text.assemble("Anotado na lista de desejos: ", (text, "cyan")))
+            if state:
+                state["missing"] = None
+    if not items:
+        console.print("A lista de desejos está vazia. Anote o que você quer encontrar e baixar depois, por exemplo: "
+                      "/wish O Capital, de Karl Marx. Logo depois de um \"não achei\", /wish sozinho anota a pergunta.",
+                      style="dim")
+        return
+    console.print("[bold]Lista de desejos[/]")
+    width = len(str(len(items)))
+    for n, w in enumerate(items, 1):
+        console.print(Text(f"  {n:>{width}}  ").append(w))
+    console.print("/wish texto anota mais um; /wish remove 2 risca o item 2. /download baixa acervos offline (ZIM); "
+                  "/save URL guarda uma página da web.", style="dim")
+
+
+def file_name(title):
+    """A title as a Windows file name: without the characters Windows refuses, at most 80 characters."""
+    name = " ".join(re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", title).split())[:80].rstrip(" .")
+    if re.fullmatch(r"con|prn|aux|nul|com\d|lpt\d", name, re.I):
+        name += "_"
+    return name or "pagina"
+
+
+def free_path(path):
+    """path, or 'name (2).ext', 'name (3).ext'... when it is taken."""
+    n, free = 2, path
+    while free.exists():
+        free, n = path.with_stem(f"{path.stem} ({n})"), n + 1
+    return free
+
+
+def shown_path(path):
+    return str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path)
+
+
+def saved_url(path):
+    """The address a page saved by /save came from, from its file."""
+    with contextlib.suppress(OSError):
+        m = re.search(r'<meta name="alexandria-url" content="([^"]*)"', path.read_text(encoding="utf-8")[:4000])
+        return html.unescape(m.group(1)) if m else None
+
+
+def page_title(page):
+    """The title of a web page: the <h1> of its main part, else og:title, else <title>."""
+    h1 = page.select_one('main h1, article h1, [role="main"] h1')
+    og = page.find("meta", attrs={"property": "og:title"})
+    for text in (h1.get_text(" ") if h1 else "", og.get("content", "") if og else "",
+                 page.title.get_text() if page.title else ""):
+        if text := " ".join(text.split()).rstrip(PERMALINK).strip():
+            return text
+    return ""
+
+
+def drop_junk(page):
+    """Takes out what is not the text of the page: scripts, menus, headers and footers, forms, hidden parts, ads,
+    the "¶" links of headings and the note marks ("[12]"), which the model would take for citations."""
+    for tag in page(PAGE_JUNK):
+        tag.decompose()
+    for tag in page.find_all(True):
+        if tag.decomposed:
+            continue
+        text = tag.get_text().strip() if tag.name in ("a", "sup") else ""
+        if (tag.get("role") in JUNK_ROLES or tag.get("aria-hidden") == "true" or tag.has_attr("hidden")
+                or re.search(r"display\s*:\s*none", tag.get("style") or "")
+                or any(JUNK_CLASS.fullmatch(c) for c in tag.get("class") or [])
+                or (tag.name == "a" and text and not text.strip(PERMALINK))
+                or (tag.name == "sup" and re.fullmatch(r"\[[^\[\]]{1,20}\]", text))):
+            tag.decompose()
+
+
+def main_content(page):
+    """The part of a page that holds its text: the <main> and, inside it, the <article>, each when it holds at least
+    half of the text around it. A page that lists many articles keeps them all."""
+    root = page.body or page
+    for selector in ('main, [role="main"]', "article"):
+        size = len(root.get_text(" ", strip=True))
+        best = max(root.select(selector), key=lambda e: len(e.get_text(" ", strip=True)), default=None)
+        if best is not None and len(best.get_text(" ", strip=True)) >= size / 2:
+            root = best
+    return root
+
+
+def page_html(node, base):
+    """The text structure of a node as clean HTML: PAGE_TAGS without attributes (a link keeps its address, made
+    absolute; a table cell, its span); any other tag gives way to its content."""
+    out = []
+    for child in node.children:
+        if isinstance(child, NavigableString):
+            if not isinstance(child, PreformattedString):  # comments, doctype, CDATA
+                out.append(html.escape(str(child), quote=False))
+            continue
+        name = child.name
+        if name in ("br", "hr"):
+            out.append(f"<{name}>")
+        elif name in PAGE_TAGS:
+            attrs = ""
+            if name == "a" and child.get("href"):
+                url = urllib.parse.urljoin(base, child["href"])
+                attrs = f' href="{html.escape(url)}"' if url.startswith(("http://", "https://")) else ""
+            for span in ("colspan", "rowspan"):
+                if name in ("td", "th") and str(child.get(span, "")).isdigit():
+                    attrs += f' {span}="{child[span]}"'
+            out.append(f"<{name}{attrs}>{page_html(child, base)}</{name}>")
+        else:
+            out.append(page_html(child, base) + "\n" * (name not in INLINE_TAGS))
+    return "".join(out)
+
+
+def tidy(body):
+    """Without empty paragraphs and blocks, nor runs of blank lines."""
+    while True:
+        new = re.sub(r"<(p|div|section|figure|ul|ol|li|dl|dd|blockquote|em|strong|b|i|small|a)( href=\"[^\"]*\")?>"
+                     r"\s*</\1>", "", body)
+        if new == body:
+            break
+        body = new
+    return re.sub(r"\n\s*\n\s*\n+", "\n\n", body).strip()
+
+
+def save_html(data, charset, url):
+    """Saves a web page as clean HTML in biblioteca/web. The same address saved again updates its file. Returns
+    the path, or None when the page brought almost no text."""
+    page = BeautifulSoup(data, "html.parser", from_encoding=charset)
+    title = page_title(page) or urllib.parse.urlsplit(url).hostname
+    lang = page.html.get("lang") if page.html else None
+    author = page.find("meta", attrs={"name": re.compile(r"^author$", re.I)})  # cited with the title
+    author = " ".join(author.get("content", "").split()) if author else ""
+    drop_junk(page)
+    root = main_content(page)
+    try:
+        body = tidy(page_html(root, url))
+    except RecursionError:  # tags nested too deep: keeps the paragraphs
+        body = "\n".join(f"<p>{html.escape(line.strip())}</p>" for line in root.get_text("\n").split("\n")
+                         if line.strip())
+    words = len(BeautifulSoup(body, "html.parser").get_text(" ").split())
+    if words < MIN_PAGE_WORDS:
+        console.print(Text(f"Não guardei {url}: a página veio quase sem texto. Ela pode montar o texto com "
+                           "JavaScript ou pedir login; nesse caso, salve-a pelo navegador (Ctrl+S, \"somente HTML\") "
+                           "na pasta biblioteca.", style="yellow"))
+        return None
+    if not re.search(r"<h1[ >]", body):
+        body = f"<h1>{html.escape(title)}</h1>\n{body}"
+    document = SAVED_PAGE.format(lang=f' lang="{html.escape(lang)}"' if lang else "", title=html.escape(title),
+                                 author=f'\n<meta name="author" content="{html.escape(author)}">' * bool(author),
+                                 url=html.escape(url), date=time.strftime("%Y-%m-%d"), body=body)
+    same = re.compile(r'<meta name="alexandria-saved"[^>]*>')
+    previous = next((p for p in sorted(WEB.glob("*.htm*")) if saved_url(p) == url), None)
+    if previous and same.sub("", previous.read_text(encoding="utf-8")) == same.sub("", document):
+        console.print(Text(f"Essa página já estava salva, sem mudanças: {shown_path(previous)}"))
+        return previous
+    path = previous or free_path(WEB / f"{file_name(title)}.html")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(document, encoding="utf-8")
+    words = f"{words:,}".replace(",", ".")
+    console.print(Text(f"Página {'atualizada' if previous else 'salva'}: {shown_path(path)} ({words} palavras)."))
+    search_note()
+    return path
+
+
+def save_page(url):
+    """/save and the save command: downloads a web page into biblioteca/web, keeping only its text in a clean HTML
+    file that also opens in the browser. A link to a document the import reads (PDF, EPUB, DOCX, TXT...) keeps
+    the document itself. It joins the search at the next import. Returns the path, or None."""
+    if not re.match(r"https?://", url, re.I):
+        url = "https://" + url
+    try:
+        with console.status(f"Baixando {url}…"):
+            request = urllib.request.Request(url, headers=WEB_HEADERS)
+            with urllib.request.urlopen(request, timeout=60) as resp:
+                kind, charset = resp.headers.get_content_type(), resp.headers.get_content_charset()
+                url, attached = resp.geturl(), resp.headers.get_filename()
+                data = resp.read(PAGE_LIMIT + 1)
+    except urllib.error.HTTPError as error:
+        hint = " (alguns sites recusam programas que não são navegadores)" if error.code in (401, 403, 429) else ""
+        console.print(Text(f"O site respondeu com o erro {error.code}{hint}: {url}", style="yellow"))
+        return None
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        console.print(Text(f"Não consegui abrir {url}: confira o endereço e a internet ({error}).", style="yellow"))
+        return None
+    if len(data) > PAGE_LIMIT:
+        console.print(Text(f"Não guardei {url}: tem mais de {PAGE_LIMIT // 2**20} MB.", style="yellow"))
+        return None
+    address = urllib.parse.unquote(urllib.parse.urlsplit(url).path)
+    suffix = Path(attached or address).suffix.lower()
+    page = kind in ("text/html", "application/xhtml+xml")  # the type the site declares wins over the address
+    kind = None if page else suffix if suffix in FORMATS else DOCUMENT_TYPES.get(kind)
+    if page or kind in (".html", ".htm"):
+        return save_html(data, charset, url)
+    if kind is None:
+        console.print(Text(f"Não guardei {url}: não é uma página nem um documento que o Alexandria lê "
+                           f"({FORMAT_NAMES}).", style="yellow"))
+        return None
+    stem = Path(attached or posixpath.basename(address)).stem or urllib.parse.urlsplit(url).hostname
+    path = WEB / f"{file_name(stem)}{kind}"
+    if path.exists() and path.read_bytes() == data:
+        console.print(Text(f"Esse documento já estava na biblioteca: {shown_path(path)}"))
+        return path
+    path = free_path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    console.print(Text(f"Documento salvo: {shown_path(path)} ({instalar.readable(len(data))})."))
+    search_note()
+    return path
+
+
+def search_note():
+    """After /save: the file joins the search at the next import, which runs when Alexandria opens."""
+    console.print("Entra na busca na próxima vez que você abrir o Alexandria (ou rode: python alexandria.py import).",
+                  style="dim")
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     move_old_library()
+    config = instalar.load_config()
+    if instalar.adopt_zim_choice(config):  # config.json from before several ZIMs
+        instalar.save_config(config)
+        OFF.update(config["desligados"])
     # Commands and options are in English; their Portuguese names also work and come second in the help.
     parser = argparse.ArgumentParser(
         prog="python alexandria.py", usage="%(prog)s [command] [options]",
@@ -1903,14 +2397,14 @@ def main():
     ask.set_defaults(func=cmd_ask)
 
     search = sub.add_parser("search", aliases=["buscar"],
-                            help="lists the closest passages in your documents and the ZIM, without the model")
+                            help="lists the closest passages in your documents and ZIMs, without the model")
     search.add_argument("query", help="what to look for, in quotes")
     limit_option(search, 5, "passages listed")
     search.add_argument("--chars", "--trecho", type=int, default=200, metavar="N",
                         help="characters shown of each passage (default 200)")
     search.set_defaults(func=cmd_search)
 
-    zim = sub.add_parser("zim", help="searches articles in the ZIM")
+    zim = sub.add_parser("zim", help="searches articles in the ZIMs that are on")
     zim.add_argument("term", help="what to look for, in quotes")
     limit_option(zim, 5, "articles listed")
     zim.set_defaults(func=cmd_zim)
@@ -1922,6 +2416,22 @@ def main():
                          help="documents or folders to copy; with nothing, just checks the biblioteca folder")
     imports.add_argument("--rebuild", "--refazer", action="store_true", help="rebuilds the whole index")
     imports.set_defaults(func=cmd_import)
+
+    download = sub.add_parser("download", aliases=["baixar"],
+                              help="downloads offline collections (ZIMs) from the Kiwix catalog: Wikipedia, "
+                                   "dictionaries, books... (the same as /download in start)")
+    download.set_defaults(func=lambda args: download_zims())
+
+    save = sub.add_parser("save", aliases=["salvar"],
+                          help="saves web pages in the biblioteca folder, to read and search offline")
+    save.add_argument("urls", nargs="+", metavar="url", help="address of the page, or of a PDF, EPUB...")
+    save.set_defaults(func=lambda args: [save_page(url) for url in args.urls])
+
+    wishes = sub.add_parser("wish", aliases=["desejo"],
+                            help="your wish list, of books and ZIMs to get later: shows it; with a text, adds it; "
+                                 "\"remove N\" crosses item N out")
+    wishes.add_argument("text", nargs="*", help="what to add (\"O Capital, de Karl Marx\"), or remove N")
+    wishes.set_defaults(func=lambda args: wish(" ".join(args.text)))
 
     # Developer commands: without help=, argparse leaves them out of the main help (they are in the epilog).
     evaluate = sub.add_parser("eval", aliases=["avaliar"], description="Measures the search with the questions "

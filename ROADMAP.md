@@ -53,10 +53,11 @@ Alexandria has two sides that share the same collection: an **assistant** that s
 
 ## 4. Offline browser
 
-- [ ] Several ZIMs (Wikipedia, Wiktionary, DevDocs...) searched in parallel, each one turned on and off like the books
-- [ ] Download and update ZIMs from the Kiwix catalog when online
-- [ ] Save web pages into the library
-- [ ] Wish list: what the assistant couldn't find, to download later
+- [x] Several ZIMs (Wikipedia, Wiktionary, DevDocs...) searched in parallel, each one turned on and off like the books
+- [x] Download and update ZIMs from the Kiwix catalog when online (`/download`): the popular ones in Portuguese, a catalog search or a `.zim` of one's own
+- [x] Save web pages into the library (`/save`), as clean HTML with only the text; a link to a PDF or EPUB saves the document
+- [ ] Import a saved page right away, without reopening Alexandria
+- [x] Wish list (`/wish`): what the assistant couldn't find, or any book or ZIM, to download later
 
 ## 5. Interface
 

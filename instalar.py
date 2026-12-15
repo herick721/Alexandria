@@ -1,7 +1,10 @@
 """Alexandria installer: installs the Python packages and downloads, verifies and organizes programs, models and
-the ZIM. Uses only the standard library, so it runs before any package is installed. Safe to run again: it skips
-whatever is already there. Messages are in Portuguese, like the rest of the user interface."""
+a ZIM. Uses only the standard library, so it runs before any package is installed. Safe to run again: it skips
+whatever is already there. Messages are in Portuguese, like the rest of the user interface.
+
+alexandria.py imports it for the ZIM menu, the Kiwix catalog and the downloads (/download)."""
 import argparse
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -97,10 +100,17 @@ LANGUAGES = {"eng": "inglês", "spa": "espanhol", "fra": "francês", "deu": "ale
              "mul": "vários idiomas"}
 
 ASSUME_YES = False  # --sim: accepts the default answers without asking
+ALWAYS_ASK = False  # set by alexandria.py: inside the program, the menus always wait for an answer
+
+
+class CorruptDownload(Exception):
+    """The downloaded file is not the one expected (its SHA-256 does not match)."""
 
 
 def readable(n):
-    return f"{n / 1e9:.1f} GB".replace(".", ",") if n >= 1e9 else f"{max(n / 1e6, 1):.0f} MB"
+    if n >= 1e9:
+        return f"{n / 1e9:.1f} GB".replace(".", ",")
+    return f"{n / 1e6:.0f} MB" if n >= 1e6 else f"{max(n / 1e3, 1):.0f} KB"
 
 
 def plain(text):
@@ -109,7 +119,7 @@ def plain(text):
 
 
 def interactive():
-    return not ASSUME_YES and sys.stdin.isatty()
+    return ALWAYS_ASK or (not ASSUME_YES and sys.stdin.isatty())
 
 
 def ask(text, default):
@@ -155,7 +165,7 @@ def download(item, dest):
     print()
     if digest.hexdigest() != item["sha256"]:
         partial.unlink()
-        sys.exit(f"O arquivo {item['file']} veio corrompido ou diferente do esperado. Rode o instalador de novo.")
+        raise CorruptDownload(item["file"])
     partial.replace(dest)
 
 
@@ -309,6 +319,30 @@ def zim_date(file):
     return m.group(0) if (m := re.search(r"\d{4}-\d{2}(?=\.zim$)", file)) else ""
 
 
+def is_zim(path):
+    """ZIM files start with these 4 bytes; anything else is another format or an incomplete download."""
+    with open(path, "rb") as f:
+        return f.read(4) == b"ZIM\x04"
+
+
+def downloaded_zims():
+    """ZIMs in recursos as {base name: file}, only the newest version of each: an older version left behind by an
+    update stays out."""
+    return {zim_base(p.name): p.name for p in sorted(RESOURCES.glob("*.zim"))}
+
+
+def adopt_zim_choice(config):
+    """config.json used to name the one ZIM in use ("zim", null for none). Now every ZIM in recursos joins the
+    answers unless it is turned off, so the others found there are turned off, once, to keep that choice. Returns
+    True when the config changed."""
+    if "zim" not in config:
+        return False
+    chosen = zim_base(config.pop("zim") or "")
+    others = [file for base, file in downloaded_zims().items() if base != chosen]
+    config["desligados"] = sorted(set(config.get("desligados", [])) | set(others))
+    return True
+
+
 def zim_label(z):
     """'Wikipédia, sem imagens', or 'Wikipedia, sem imagens (inglês)' when it is not in Portuguese."""
     label = z["title"] + (f", {FLAVOURS.get(z['flavour'], z['flavour'])}" if z["flavour"] else "")
@@ -357,17 +391,18 @@ def zim_download(z, name=None):
 
 
 def take_zim(z, local, name=None):
-    """Turns a choice into (file to use, item to download or None). None when the download data could not be read.
-    A ZIM already downloaded is kept, unless the user wants the newer version from the catalog."""
+    """Turns a choice into (whether it is settled, item to download or None). A ZIM already downloaded is kept,
+    unless the user wants the newer version from the catalog. Not settled when the download data could not be
+    read: the menu comes back."""
     if local and (z is None or zim_date(local) >= zim_date(z["file"])):
-        return local, None
-    if local and not confirm(f"Há uma versão mais nova ({z['file']}, {readable(z['size'])}). Baixar?", default=False):
-        return local, None
+        print(f"Esse já está baixado ({local}).")
+        return True, None
+    if local and not confirm(f"Há uma versão mais nova ({z['file']}, {readable(z['size'])}). Baixar?"):
+        return True, None
     item = zim_download(z, name)
     if item is None:
         print("Não consegui ler os dados de download desse ZIM; tente de novo mais tarde.")
-        return None
-    return item["file"], item
+    return item is not None, item
 
 
 def search_zims(portuguese):
@@ -392,18 +427,38 @@ def search_zims(portuguese):
     return None
 
 
-def choose_zim(current):
-    """Returns (ZIM file to use or None, item to download or None)."""
-    print("Um ZIM é a cópia offline de um site, como a Wikipédia. O Alexandria pesquisa nele junto com os seus\n"
-          "documentos, um ZIM por vez. Um .zim que você baixar por conta própria (library.kiwix.org) e puser em\n"
-          "recursos também aparece aqui.")
-    downloaded = {zim_base(p.name): p.name for p in sorted(RESOURCES.glob("*.zim"))}  # newest version of each
+def wait_own_zim():
+    """Explains how to use a ZIM downloaded elsewhere, opens recursos and waits for the file. Returns True when a new
+    one arrived."""
+    if not interactive():
+        return False
+    before = {p.name for p in RESOURCES.glob("*.zim")}
+    print("\nPara usar um ZIM que você mesmo baixou:\n"
+          "  1. Baixe o arquivo .zim, por exemplo em https://library.kiwix.org\n"
+          f"  2. Coloque-o nesta pasta, que abri para você:\n     {RESOURCES}")
+    RESOURCES.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.startfile(RESOURCES)
+    while ask("Aperte Enter quando o arquivo estiver lá (ou v para voltar): ", "") != "v":
+        new = sorted({p.name for p in RESOURCES.glob("*.zim")} - before)
+        good = [name for name in new if is_zim(RESOURCES / name)]
+        if good:
+            print(f"Encontrei {', '.join(good)}.")
+            return True
+        print("Ainda não encontrei nenhum ZIM novo em recursos."
+              + (f" Não parecem ZIMs completos: {', '.join(new)}." if new else ""))
+    return False
+
+
+def choose_zim(program=False):
+    """Menu of ZIMs: the most popular ones in Portuguese, the ones already downloaded, a search of the Kiwix catalog
+    and a ZIM of one's own. Returns the item to download, or None. In the installer the recommended ZIM is the
+    default while there is none; inside the program (/download), Enter goes back."""
+    downloaded = downloaded_zims()
     portuguese = catalog(lang="por", count=-1)
     if portuguese is None:
-        if not downloaded:
-            print("Não consegui consultar o catálogo do Kiwix e não há ZIM baixado: o ZIM fica para depois.")
-            return None, None
-        print("Não consegui consultar o catálogo do Kiwix; mostro só os ZIMs já baixados.")
+        print("Não consegui consultar o catálogo do Kiwix (sem internet?)"
+              + ("; mostro só os ZIMs já baixados." if downloaded else "."))
     by_base = {zim_base(z["file"]): z for z in portuguese or []}
     listed = []
     for name, flavour, description in POPULAR_ZIMS:
@@ -416,36 +471,45 @@ def choose_zim(current):
                for base, file in downloaded.items() if base not in popular]
     options = {str(n): dict(o, zim=by_base.get(o["base"]), local=downloaded.get(o["base"]))
                for n, o in enumerate(listed, 1)}
-    default = next((k for k, o in options.items() if o["local"] and o["local"] == current),
-                   next((k for k, o in options.items() if o["base"] == RECOMMENDED_ZIM),
-                        next((k for k, o in options.items() if o["local"]), "n")))
+    answers = ([f"um número de 1 a {len(options)}"] * bool(options) + ["b"] * (portuguese is not None) + ["o"]
+               + ["n"] * (not program))
+    if program:
+        none, prompt = "", "Escolha (Enter volta): "
+    else:
+        none = "n"
+        recommended = next((k for k, o in options.items() if o["base"] == RECOMMENDED_ZIM), none)
+        default = none if downloaded else recommended
+        prompt = f"Escolha [{default}]: "
     while True:
         for key, o in options.items():
             z, local = o["zim"], o["local"]
             tags = [tag for tag, on in (
-                ("recomendado", o["base"] == RECOMMENDED_ZIM),
+                ("recomendado", o["base"] == RECOMMENDED_ZIM and not local),
                 ("já baixado", local),
-                ("há versão mais nova", local and z and zim_date(z["file"]) > zim_date(local)),
-                ("em uso", local and local == current)) if on]
+                ("há versão mais nova", local and z and zim_date(z["file"]) > zim_date(local))) if on]
             size = z["size"] if z else (RESOURCES / local).stat().st_size
             print(f"  {key:>2}  {o['description']} ({readable(size)})" + (f" [{', '.join(tags)}]" if tags else ""))
         if portuguese is not None:
             print("   b  Buscar outro no catálogo do Kiwix")
-        print("   n  Nenhum: usar só os seus documentos")
-        choice = ask(f"Escolha [{default}]: ", default)
-        result = None
-        if choice == "n":
-            return None, None
-        if choice == "b" and portuguese is not None:
+        print("   o  Usar um ZIM seu: um .zim que você mesmo baixou")
+        if not program:
+            print("   n  " + ("Nenhum novo" if downloaded else "Nenhum por enquanto: usar só os seus documentos"))
+        choice = ask(prompt, none if program else default)
+        settled, item = False, None
+        if choice == none:
+            return None
+        if choice == "o":
+            settled = wait_own_zim()
+        elif choice == "b" and portuguese is not None:
             if z := search_zims(portuguese):
-                result = take_zim(z, downloaded.get(zim_base(z["file"])))
+                settled, item = take_zim(z, downloaded.get(zim_base(z["file"])))
         elif choice in options:
             o = options[choice]
-            result = take_zim(o["zim"], o["local"], o["description"])
+            settled, item = take_zim(o["zim"], o["local"], o["description"])
         else:
-            print(f"Responda um número de 1 a {len(options)}, b ou n." if options else "Responda b ou n.")
-        if result:
-            return result
+            print("Responda " + f"{', '.join(answers[:-1])} ou " * (len(answers) > 1) + f"{answers[-1]}.")
+        if settled:
+            return item
 
 
 def folder_size(path):
@@ -488,8 +552,9 @@ def main():
         sys.exit("Por enquanto o Alexandria só roda no Windows.")
     if sys.version_info < (3, 11):
         sys.exit("O Alexandria precisa do Python 3.11 ou mais novo.")
-    # Config keys stay in Portuguese so existing installs keep working.
-    config = json.loads(CONFIG_FILE.read_text(encoding="utf-8")) if CONFIG_FILE.exists() else {}
+    config = load_config()
+    if adopt_zim_choice(config):  # before any download, so a new ZIM is not taken for an old one
+        save_config(config)
 
     print("== Pacotes Python")
     install_packages()
@@ -503,7 +568,10 @@ def main():
     gpu = detect_gpu()
     model = choose_model(gpu, config.get("modelo"), args.modelo)
     print("\n== Acervo offline (ZIM)")
-    zim, new_zim = choose_zim(config.get("zim"))
+    print("Um ZIM é a cópia offline de um site, como a Wikipédia. O Alexandria pesquisa nos ZIMs junto com os seus\n"
+          "documentos. " + ("Os que você já tem continuam; escolha outro se quiser." if downloaded_zims() else
+                            "Escolha um para começar.") + " Depois, dentro do Alexandria, /download baixa outros.")
+    new_zim = choose_zim()
 
     print("\n== Downloads")
     pending = [m for m in (model, EMBEDDINGS, RERANKER, new_zim)
@@ -521,24 +589,34 @@ def main():
     else:
         print("Modelos e ZIM: já baixados.")
 
-    DATA.mkdir(exist_ok=True)
-    previous = config.get("zim")
-    config.update(modelo=model["file"], zim=zim, gpu=gpu is not None)
+    config.update(modelo=model["file"], gpu=gpu is not None)
     config.setdefault("contexto_busca", 4096)  # manual setting, see the README
-    CONFIG_FILE.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+    save_config(config)
     (ROOT / "biblioteca").mkdir(exist_ok=True)
-    print(f"\nPronto. Modelo: {model['name']}. ZIM: {zim or 'nenhum'}.")
-    if previous and previous != zim and (RESOURCES / previous).exists():
-        print(f"O ZIM anterior continua em recursos\\{previous}; apague-o se quiser liberar espaço.")
+    zims = list(downloaded_zims().values())
+    print(f"\nPronto. Modelo: {model['name']}. Acervos offline (ZIM): {', '.join(zims) or 'nenhum'}.")
     print("Para abrir o Alexandria, dê dois cliques em Alexandria.bat (ou rode: python alexandria.py).\n"
           "Coloque seus documentos (PDF, EPUB, DOCX, TXT, Markdown, HTML) na pasta biblioteca, ou arraste-os para o\n"
           "Alexandria.bat: os novos entram na busca sozinhos quando o Alexandria abre.")
-    print("Para trocar de modelo ou de ZIM, rode o instalador de novo.")
+    print("Para trocar de modelo, rode o instalador de novo. Para baixar mais acervos offline, use /download dentro\n"
+          "do Alexandria.")
+
+
+def load_config():
+    # Config keys stay in Portuguese so existing installs keep working.
+    return json.loads(CONFIG_FILE.read_text(encoding="utf-8")) if CONFIG_FILE.exists() else {}
+
+
+def save_config(config):
+    DATA.mkdir(exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":
     try:
         main()
+    except CorruptDownload as error:
+        sys.exit(f"O arquivo {error} veio corrompido ou diferente do esperado. Rode o instalador de novo.")
     except KeyboardInterrupt:
         sys.exit("\nInterrompido. Rode de novo para continuar: os downloads seguem de onde pararam.")
     except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
