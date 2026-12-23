@@ -92,6 +92,9 @@ SEARCH_CTX = int(CONFIG.get("contexto_busca", 4096))
 # Documents and ZIMs turned off with /off (documents by their name in biblioteca, ZIMs by file name): they stay in
 # the index and in recursos, but the answers leave them out.
 OFF = set(CONFIG.get("desligados", []))
+# /book: with a language model by API whose context fits a whole book, sends the book of the best chunk instead of the
+# chunks. Off unless the user turns it on: a model on this PC has room for the chunks only.
+WHOLE_BOOK = bool(CONFIG.get("livro_inteiro", False))
 PORT_LLM = 18080
 PORT_KIWIX = 18081
 PORT_EMB = 18082
@@ -156,6 +159,9 @@ VECTOR_BLOCK = 65536  # rows converted to float at a time when comparing, so the
 # (page number printed in the book) and vectors of VECTOR_DIMS numbers in 8 bits.
 INDEX_VERSION = 2
 LOOP_LINES = 6  # identical consecutive lines that count as the model looping
+# Characters sent to the model with the text around the chunks (add_neighbors()): 4 chunks and all their neighbors take
+# up to 12000, about 4000 tokens. The rest of the 8192 of the local model's context is for the rules and the answer.
+CONTEXT_CHARS = 14000
 LIMIT = 4  # chunks sent to the model: with the reranker, the best 4 are enough and the prompt stays small
 QUERY_INSTRUCTION = "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: "
 # Prefixes some embedding models were trained with, as (name pattern, question, chunk). Qwen3-Embedding takes an
@@ -176,6 +182,7 @@ API_RETRIES = 5
 API_MAX_WAIT = 60
 API_BATCH = 64  # chunks per embedding request by API (16 for the local server, whose slots are small)
 API_MAX_TOKENS = 4000  # models by API may think before answering, and that counts as tokens too
+BOOK_MAX_TOKENS = 12000  # the same with a whole book, where the answer may be a long list
 NOT_FOUND = "Não achei essa informação na sua biblioteca."
 CITATION = r"\[\d+(?:, \d+)*\]"
 
@@ -220,17 +227,20 @@ HELP = """[bold]Commands[/]
                              "/wish remove N" crosses out; right after a "not found", saves the question
   [cyan]/models[/]      [dim]/modelos[/]      shows where each model runs and changes it: on this PC or by API
                              (OpenRouter, OpenAI, Gemini, Claude, Groq, Ollama, another server...)
+  [cyan]/book on|off[/] [dim]/livro[/]        optional, only with a large model by API: reads the whole book closest to the
+                             question instead of passages of it
   [cyan]/help[/]        [dim]/ajuda[/]        shows this list
   [cyan]/exit[/]        [dim]/sair[/]         quits and stops the servers (or Ctrl+D)
 Ctrl+C stops an answer in progress; ↑↓ browse the history.
 The Portuguese names, in gray, also work."""
 COMMANDS = ["/help", "/search ", "/source ", "/zim ", "/library", "/on ", "/off ", "/download", "/save ", "/wish",
-            "/models", "/exit"]
+            "/models", "/book ", "/exit"]
 # The interactive commands are in English; their Portuguese names still work.
 COMMAND_ALIASES = {"/ajuda": "/help", "/trecho": "/source", "/busca": "/search", "/buscar": "/search",
                    "/sair": "/exit", "/quit": "/exit", "/biblioteca": "/library", "/ligar": "/on",
                    "/desligar": "/off", "/baixar": "/download", "/salvar": "/save", "/desejo": "/wish",
-                   "/desejos": "/wish", "/wishlist": "/wish", "/modelos": "/models", "/model": "/models"}
+                   "/desejos": "/wish", "/wishlist": "/wish", "/modelos": "/models", "/model": "/models",
+                   "/livro": "/book"}
 # Words that cross items out of the wish list: "/wish remove 2", "/desejo riscar 2".
 WISH_REMOVE = {"remove", "done", "riscar", "tirar", "apagar"}
 
@@ -888,7 +898,7 @@ def index_outdated():
 def library_ready(ask=True):
     """Makes sure the index's vectors come from the current embedding model. When the model changed, offers to make
     them again (only the vectors: the documents are not read again) and does it. Returns False when they stay as
-    they were: the documents are left out of the search until then. Needs the embedding server."""
+    they were: until then the documents are searched only by their words. Needs the embedding server."""
     if not DB.exists():
         return True
     with contextlib.closing(open_index()) as con:
@@ -903,7 +913,7 @@ def library_ready(ask=True):
         console.print(f"O modelo de busca mudou ({old} → {new}): a biblioteca precisa ser preparada de novo para ele, "
                       f"só os vetores, sem ler os documentos de novo ({plural(chunks, 'trecho')}{cost}).")
         if ask and not instalar.confirm("Preparar agora?"):
-            console.print("Até lá, os documentos ficam fora da busca.", style="yellow")
+            console.print("Até lá, a busca nos documentos vai só pelas palavras.", style="yellow")
             return False
         reembed_library(con)
     return True
@@ -1601,13 +1611,13 @@ def numbered_phrases(question):
 def search_docs(question, q, limit):
     """Combines vectors, BM25 and exact numbered phrases with Reciprocal Rank Fusion, keeping at most
     MAX_COMMENTARY chunks of introductions and notes. Returns the chunks and the highest cosine. Without documents,
-    returns nothing: warn_library() already told the user."""
+    returns nothing: warn_library() already told the user. With q None (the embedding model failed), or vectors of
+    another embedding model, searches only by the words and the cosine is None."""
     if not DB.exists():
         return [], 0.0
     con = open_index()  # brings an index of an older version up to date
-    if embedding_changed(con):  # vectors of another embedding model: library_ready() or warn_library() told the user
-        con.close()
-        return [], 0.0
+    if embedding_changed(con):  # library_ready() or warn_library() told the user
+        q = None
     off = sorted(OFF)  # turned off with /off
     marks = ",".join("?" * len(off))
     skip = f"rowid NOT IN (SELECT id FROM trechos WHERE arquivo IN ({marks}))"
@@ -1616,14 +1626,15 @@ def search_docs(question, q, limit):
     if not on.any():
         con.close()
         return [], 0.0
-    cos = doc_cosines(vectors, short_vector(q, vectors["dims"]))
-    cos[~on] = -np.inf
     ids = vectors["ids"]
-    best = np.argpartition(-cos, min(CANDIDATES, len(cos)) - 1)[:CANDIDATES]
-    best = best[on[best]]
     points = {}
-    for pos, i in enumerate(best[np.argsort(-cos[best])]):
-        points[int(ids[i])] = 1 / (RRF_K + pos + 1)
+    if q is not None:
+        cos = doc_cosines(vectors, short_vector(q, vectors["dims"]))
+        cos[~on] = -np.inf
+        best = np.argpartition(-cos, min(CANDIDATES, len(cos)) - 1)[:CANDIDATES]
+        best = best[on[best]]
+        for pos, i in enumerate(best[np.argsort(-cos[best])]):
+            points[int(ids[i])] = 1 / (RRF_K + pos + 1)
 
     terms = keywords(question)
     if terms:
@@ -1651,13 +1662,13 @@ def search_docs(question, q, limit):
             if commentary == MAX_COMMENTARY:
                 continue
             commentary += 1
-        result.append({"source": "doc", "file": file, "page": page, "printed": printed, "title": title,
+        result.append({"source": "doc", "id": i, "file": file, "page": page, "printed": printed, "title": title,
                        "author": author, "section": section, "commentary": bool(comment), "text": text,
-                       "cos": float(cos[np.searchsorted(ids, i)]), "exact": i in exact})
+                       "cos": None if q is None else float(cos[np.searchsorted(ids, i)]), "exact": i in exact})
         if len(result) == limit:
             break
     con.close()
-    return result, float(cos.max())
+    return result, None if q is None else float(cos.max())
 
 
 VECTORS = {}  # the chunks' vectors, kept in memory between questions by doc_vectors()
@@ -1751,10 +1762,12 @@ def zim_candidates(question):
         title = title or article["title"]
         for n, post in enumerate(posts):
             kind = f"{'Pergunta' if n == 0 else 'Resposta'}: " if qa else ""
-            for c in split_chunks(post, normalize=False):
+            texts = list(split_chunks(post, normalize=False))
+            for k, c in enumerate(texts):
                 by_zim.setdefault(book["id"], []).append(
-                    {"source": "zim", "zim": book["title"], "file": title, "link": article["link"], "exact": False,
-                     "qa": qa, "text": f"{title}\n{kind}{c}"})
+                    {"source": "zim", "id": (article["link"], n, k), "zim": book["title"], "file": title,
+                     "link": article["link"], "exact": False, "qa": qa, "post": texts, "head": f"{title}\n{kind}",
+                     "text": f"{title}\n{kind}{c}"})
     if not by_zim:
         return []
 
@@ -1768,7 +1781,12 @@ def zim_candidates(question):
 
 def rank_zim(candidates, vectors, q, limit):
     """The ZIM chunks most similar to the question (vectors: theirs), and the highest cosine. A chunk the provider
-    refused to read (a vector of zeros) is left out."""
+    refused to read (a vector of zeros) is left out. With q None (the embedding model failed), keeps the order of the
+    words they share with the question, and the cosine is None."""
+    if q is None:
+        for c in candidates:
+            c["cos"] = None
+        return candidates[:limit], None
     candidates = [c for c, v in zip(candidates, vectors) if v.any()]
     vectors = vectors[vectors.any(axis=1)] if len(vectors) else vectors
     if not candidates:
@@ -1793,29 +1811,145 @@ def keep_exact(candidates):
         c["exact"] = c["exact"] and (c["file"] == main if main else c["score"] >= EXACT_MIN_RERANK)
 
 
+def join_chunks(before, after):
+    """Two consecutive chunks as one text, without the CHUNK_OVERLAP they share."""
+    for size in range(min(len(before), len(after), CHUNK_OVERLAP + 20), 9, -1):
+        if before.endswith(after[:size]):
+            return before + after[size:]
+    return f"{before}\n{after}"
+
+
+def add_neighbors(chunks):
+    """Gives each chosen chunk the text right before and after it, in the same document and section or the same post
+    of a ZIM. The search needs small chunks, but an answer often goes on past the cut: a list of names split by a
+    page break reached the model in half. A neighbor goes in once, and never when it was chosen itself. The pages a
+    document's chunk now covers go to "span", for the citation."""
+    used = {c["id"] for c in chunks}
+    room = CONTEXT_CHARS - sum(len(c["text"]) for c in chunks)
+    con = open_index() if any(c["source"] == "doc" for c in chunks) else None
+
+    def neighbor(c, i):
+        """The text and pages of the chunk with that id, when it goes with c, was not used yet and there is room."""
+        nonlocal room
+        if i in used:
+            return None
+        if c["source"] == "zim":
+            texts, k = c["post"], i[2]
+            row = (texts[k], None, None) if 0 <= k < len(texts) else None
+        else:
+            row = con.execute("SELECT texto, pagina, pagina_impressa FROM trechos WHERE id = ? AND arquivo = ? AND "
+                              "secao IS ? AND comentario = ?",
+                              (i, c["file"], c["section"], int(c["commentary"]))).fetchone()
+        if not row or len(row[0]) > room:
+            return None
+        used.add(i)
+        room -= len(row[0])
+        return row
+
+    wide = []
+    for c in chunks:
+        i = c["id"]
+        before, after = ((*i[:2], i[2] - 1), (*i[:2], i[2] + 1)) if c["source"] == "zim" else (i - 1, i + 1)
+        c, before, after = dict(c), neighbor(c, before), neighbor(c, after)
+        head = c.get("head", "")  # the title line of a ZIM chunk stays first
+        c["text"] = c["text"].removeprefix(head)
+        pages = [(c.get("page"), c.get("printed"))]
+        if before:
+            c["text"] = join_chunks(before[0], c["text"])
+            pages.insert(0, before[1:])
+        if after:
+            c["text"] = join_chunks(c["text"], after[0])
+            pages.append(after[1:])
+        c["text"] = head + c["text"]
+        if pages[0] != pages[-1]:
+            c["span"] = pages[0], pages[-1]
+        wide.append(c)
+    if con:
+        con.close()
+    return wide
+
+
+def whole_book(chunks):
+    """With /book on, the whole document of the best chunk that came from one, a chunk per page (or section), instead
+    of the chosen chunks. Without a document among them, or with a language model on this PC, the chunks as they are."""
+    best = next((c for c in chunks if c["source"] == "doc"), None)
+    if not WHOLE_BOOK or LLM["local"] or not best:
+        return chunks
+    with contextlib.closing(open_index()) as con:
+        rows = con.execute("SELECT id, pagina, pagina_impressa, texto, secao, comentario FROM trechos "
+                           "WHERE arquivo = ? ORDER BY id", (best["file"],)).fetchall()
+    book = []
+    for i, page, printed, text, section, comment in rows:
+        if book and (book[-1]["page"], book[-1]["section"]) == (page, section):
+            book[-1]["text"] = join_chunks(book[-1]["text"], text)
+        else:
+            book.append({"source": "doc", "id": i, "file": best["file"], "page": page, "printed": printed,
+                         "title": best["title"], "author": best["author"], "section": section,
+                         "commentary": bool(comment), "text": text, "exact": False})
+    return book
+
+
+def switch_book(arg):
+    """/book on and /book off: whether the answers read the whole book, saved in config.json. Alone, says how it is."""
+    global WHOLE_BOOK
+    choice = {"on": True, "ligar": True, "off": False, "desligar": False}.get(arg.lower())
+    if choice and LLM["local"]:
+        console.print("O livro inteiro não cabe na memória de um modelo no seu PC: isso só funciona com um modelo de "
+                      "linguagem por API de contexto grande (/models). A busca por trechos continua igual.",
+                      style="yellow")
+        return
+    if choice is not None:
+        WHOLE_BOOK = choice
+        config = instalar.load_config()
+        config["livro_inteiro"] = choice
+        instalar.save_config(config)
+    console.print(f"Livro inteiro: {'ligado' if WHOLE_BOOK else 'desligado'}. " + (
+        f"Cada pergunta manda para {LLM.get('name', 'o provedor')} o texto todo do livro mais próximo dela. Demora mais "
+        "e só funciona se o modelo tiver contexto para isso. /book off volta aos trechos." if WHOLE_BOOK else
+        "As respostas usam só os trechos escolhidos pela busca. /book on liga."))
+
+
+def search_failed(setup, error, instead):
+    """Tells that a search model failed and what the search does without it."""
+    console.print(Text(f"O {instalar.ROLES[setup['role']]} falhou; {instead}. ({error})", style="yellow"))
+
+
 def retrieve(question, limit):
     """Chunks from the documents and the ZIM. Each source only joins if it has something relevant (cosine above the
     threshold); candidates from the sources that joined go through the reranker, and only the ones it approves
-    (or exact-phrase hits) are sent to the model."""
+    (or exact-phrase hits) are sent to the model, with the text around them (add_neighbors()). When the embedding or
+    the reranking model fails, the search goes on without it, less precise: the language model still says when the
+    chunks don't answer."""
     zim = zim_candidates(question)
-    q, zim_vectors = embed_question(question, [c["text"] for c in zim])  # one request for both
+    try:
+        q, zim_vectors = embed_question(question, [c["text"] for c in zim])  # one request for both
+    except (ApiError, OSError) as error:
+        search_failed(EMB, error, "buscando só pelas palavras")
+        q, zim_vectors = None, []
     docs, cos_docs = search_docs(question, q, RERANK_CANDIDATES)
     zim, cos_zim = rank_zim(zim, zim_vectors, q, RERANK_CANDIDATES)
     # bool(): with a threshold of 0 (a model by API without its own), a source with nothing must not take the place
     # of the other.
-    docs_ok = bool(docs) and (cos_docs >= MIN_COS or any(c["exact"] for c in docs))
-    zim_ok = bool(zim) and cos_zim >= MIN_COS_ZIM
+    docs_ok = bool(docs) and (cos_docs is None or cos_docs >= MIN_COS or any(c["exact"] for c in docs))
+    zim_ok = bool(zim) and (cos_zim is None or cos_zim >= MIN_COS_ZIM)
     if docs_ok and zim_ok:
         candidates = docs[:RERANK_CANDIDATES // 2] + zim[:RERANK_CANDIDATES // 2]
     else:
         candidates = docs if docs_ok else zim if zim_ok else []
     chunks = []
     if candidates:
-        for c, score in zip(candidates, rerank(question, [c["text"] for c in candidates])):
-            c["score"] = score
-        keep_exact(candidates)
-        candidates.sort(key=lambda c: (c["exact"], c["score"]), reverse=True)
-        chunks = [c for c in candidates if c["exact"] or c["score"] >= MIN_RERANK][:limit]
+        try:
+            scores = rerank(question, [c["text"] for c in candidates])
+        except (ApiError, OSError) as error:
+            search_failed(RERANK, error, "usando os primeiros trechos da busca")
+            half = -(-limit // 2) if docs_ok and zim_ok else limit
+            chunks = add_neighbors((docs[:half] * docs_ok + zim[:half] * zim_ok)[:limit])
+        else:
+            for c, score in zip(candidates, scores):
+                c["score"] = score
+            keep_exact(candidates)
+            candidates.sort(key=lambda c: (c["exact"], c["score"]), reverse=True)
+            chunks = add_neighbors([c for c in candidates if c["exact"] or c["score"] >= MIN_RERANK][:limit])
     return {"chunks": chunks, "docs": docs, "zim": zim, "cos_docs": cos_docs, "cos_zim": cos_zim}
 
 
@@ -1832,6 +1966,9 @@ def label(c):
     if c["source"] == "zim":
         return f"{c['zim']}: {c['file']}"
     page = c.get("printed") or c["page"]
+    if "span" in c:  # with the text around it (add_neighbors()) the chunk may cover more than one page
+        first, last = (printed or n for n, printed in c["span"])
+        page = f"{first}-{last}"
     return ", ".join(p for p in (book_name(c), c.get("section"), page and f"p. {page}") if p)
 
 
@@ -1842,7 +1979,8 @@ def where(c):
         return ""
     parts = [c["file"]] * bool(c.get("title"))
     if c.get("printed") and c["printed"] != str(c["page"]):
-        parts.append(f"p. {c['page']} do PDF")
+        first, last = (n for n, _ in c.get("span", [(c["page"], None)] * 2))
+        parts.append(f"p. {first}{f'-{last}' * (last != first)} do PDF")
     return ", ".join(parts)
 
 
@@ -1966,7 +2104,8 @@ def open_answer(messages, retry):
     temperature = 0.3 if retry else 0
     if not LLM["local"]:
         payload = {"model": LLM["model"], "messages": messages, "temperature": temperature,
-                   "max_tokens": API_MAX_TOKENS, "stream": True, **LLM.get("extra", {})}
+                   "max_tokens": BOOK_MAX_TOKENS if WHOLE_BOOK else API_MAX_TOKENS, "stream": True,
+                   **LLM.get("extra", {})}
         return api_open(LLM, "chat/completions", payload, timeout=600)
     payload = {"messages": messages, "temperature": temperature, "max_tokens": 900, "stream": True,
                "chat_template_kwargs": {"enable_thinking": False}, **({"cache_prompt": False} if retry else {})}
@@ -2035,7 +2174,7 @@ def show_sources(sources, cited, with_link):
     else:
         console.print("O modelo não indicou de onde tirou a resposta. Confira nas fontes consultadas (/source N):",
                       style="yellow")
-    for n, (_, chunks) in enumerate(sources[:cited or None], 1):
+    for n, (_, chunks) in enumerate(sources[:cited or (LIMIT if WHOLE_BOOK else None)], 1):
         console.print(Text(f"  [{n}] ", style="dim").append(cited_as(chunks[0])))
         if with_link and chunks[0]["source"] == "zim":
             url = article_url(chunks[0]["link"])
@@ -2051,11 +2190,16 @@ def show_answer(raw, finish, chunks):
         show_sources(sources, cited, with_link=False)
 
 
+def cosine(value, digits=2):
+    """A similarity on screen; '-' when the search went only by the words."""
+    return "-" if value is None else f"{value:.{digits}f}"
+
+
 def show_search(r, chars):
-    console.print(f"Maior similaridade: documentos {r['cos_docs']:.2f} (limiar {MIN_COS:.2f}), "
-                  f"ZIM {r['cos_zim']:.2f} (limiar {MIN_COS_ZIM:.2f})", style="dim")
+    console.print(f"Maior similaridade: documentos {cosine(r['cos_docs'])} (limiar {MIN_COS:.2f}), "
+                  f"ZIM {cosine(r['cos_zim'])} (limiar {MIN_COS_ZIM:.2f})", style="dim")
     for c in r["docs"] + r["zim"]:
-        extra = (f"  cos {c['cos']:.2f}" + (f"  nota {c['score']:.2f}" if "score" in c else "")
+        extra = (f"  cos {cosine(c['cos'])}" + (f"  nota {c['score']:.2f}" if "score" in c else "")
                  + ("  exato" if c["exact"] else "") + ("  introdução ou notas" if c.get("commentary") else ""))
         console.print(cited_as(c).append(extra, style="dim"))
         if chars:
@@ -2114,8 +2258,8 @@ def warn_library():
     there)."""
     changed, removed = library_changes()
     if index_outdated():
-        console.print("O modelo de busca mudou: os documentos ficam fora da busca até a biblioteca ser preparada para "
-                      "ele. Rode: python alexandria.py import (ou abra o modo interativo).", style="yellow")
+        console.print("O modelo de busca mudou: a busca nos documentos vai só pelas palavras até a biblioteca ser "
+                      "preparada para ele. Rode: python alexandria.py import (ou abra o modo interativo).", style="yellow")
     elif changed or removed:
         n = len(changed) + len(removed)
         console.print(f"{n} documento{'s' * (n > 1)} novo{'s' * (n > 1)} ou alterado{'s' * (n > 1)} ainda fora da "
@@ -2129,7 +2273,7 @@ def warn_library():
 def ask_question(question, limit, state):
     t0 = time.time()
     with console.status(searching_label()):
-        chunks = retrieve(question, limit)["chunks"]
+        chunks = whole_book(retrieve(question, limit)["chunks"])
     state["sources"] = apply_citations("", chunks)[1]
     state["missing"] = question  # for /wish, until an answer is found
     if not chunks:
@@ -2201,6 +2345,8 @@ def run_line(line, state, limit):
         wish(rest, state)
     elif command == "/models":
         change_models()
+    elif command == "/book":
+        switch_book(rest)
     elif command:
         console.print(Text(f"Comando desconhecido: {typed}. /help lista os comandos."))
     else:
@@ -2273,8 +2419,12 @@ def cmd_start(args):
             console.print(f"[green]✓[/] {name} [dim]({escape(detail)}) {time.time() - t0:.0f} s[/]")
         # Documents added, changed or removed since the last import, after the vectors of another embedding model
         # are made again.
-        if library_ready() and any(library_changes()):
-            import_library()
+        try:
+            if library_ready() and any(library_changes()):
+                import_library()
+        except ApiError as error:  # opens anyway: what is already in the index can still be searched
+            console.print(Text(f"{error}\nA biblioteca fica como estava; tento de novo na próxima vez que o Alexandria "
+                               "abrir.", style="yellow"))
         console.print(f"{library_summary()} Digite uma pergunta ou /help.\n")
         # sources: of the last answer, for /source; missing: the last question without an answer, for /wish;
         # stack: the servers, so /download can start kiwix-serve when the first ZIM arrives
@@ -2302,9 +2452,9 @@ def cmd_ask(args):
     cold = LLM["local"] and not port_in_use(PORT_LLM)  # no interactive mode open: this command loads it by itself
     with embedding_server(), rerank_server(), kiwix_server():
         r = retrieve(args.question, args.limit)
-    chunks = r["chunks"]
+    chunks = whole_book(r["chunks"])
     if args.verbose:
-        console.print(f"[similaridade: documentos {r['cos_docs']:.3f}, ZIM {r['cos_zim']:.3f}, limiar {MIN_COS}]",
+        console.print(f"[similaridade: documentos {cosine(r['cos_docs'], 3)}, ZIM {cosine(r['cos_zim'], 3)}, limiar {MIN_COS}]",
                       style="dim", markup=False)
         console.print(Text("[trechos: " + ", ".join(f"T{i}={label(c)}" for i, c in enumerate(chunks, 1)) + "]",
                            style="dim"))
@@ -2391,7 +2541,7 @@ def cmd_eval(args):
             if args.verbose:  # to set the thresholds of another model
                 scores = ", ".join(f"{c['score']:.3f}{'*' * any(matches(e, c) for e in expected)}"
                                    for c in r["docs"] + r["zim"] if "score" in c)
-                console.print(f"    cos documentos {r['cos_docs']:.3f}, ZIM {r['cos_zim']:.3f}; notas do reranker "
+                console.print(f"    cos documentos {cosine(r['cos_docs'], 3)}, ZIM {cosine(r['cos_zim'], 3)}; notas do reranker "
                               f"(* = trecho esperado): {scores or 'nenhum candidato'}", style="dim", markup=False)
     summary = f"\n{count['ok']} ok, {count['falha']} falhas"
     if count["?"]:

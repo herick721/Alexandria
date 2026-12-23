@@ -85,9 +85,10 @@ flowchart TD
     D4 --> G{"Algo parecido<br/>o bastante?"}
     Z2 --> G
     G -- sim --> R["Seleção de trechos<br/>dá nota a cada trecho<br/>e aprova até 4"]
+    R --> V["Texto em volta<br/>o trecho anterior<br/>e o seguinte"]
     G -- não --> N(["Não achei essa informação<br/>na sua biblioteca."])
     R -- nenhum aprovado --> N
-    R --> L["Modelo de linguagem<br/>responde só com eles<br/>e cita cada frase"]
+    V --> L["Modelo de linguagem<br/>responde só com eles<br/>e cita cada frase"]
     L -. os trechos não respondem .-> N
     L --> C["Conferência<br/>descarta as citações<br/>inventadas"]
     C --> A(["Resposta + Fontes<br/>livro, capítulo, página"])
@@ -101,6 +102,8 @@ O que cada etapa resolve:
 - **Duas buscas juntas.** A busca por palavras acha o termo exato (um nome próprio, "lei 15"); a busca por sentido acha o trecho que trata do assunto com outras palavras. As listas são somadas por posição (Reciprocal Rank Fusion), então um trecho bem colocado nas duas sobe. Perguntas como "lei 15" ou "capítulo IV" também buscam a frase exata, que só passa na frente no livro de que a pergunta trata.
 - **Só entra o que tem a ver.** Os documentos e os ZIMs só participam se tiverem algo parecido o bastante com a pergunta; quando os dois participam, cada um leva 4 dos 8 candidatos. Quando nada passa, a resposta é "não achei", sem nem chamar o modelo de linguagem.
 - **Um juiz antes do modelo.** O modelo de seleção de trechos (reranker) lê a pergunta e cada candidato juntos, o que é mais preciso que comparar vetores, e só os que ele aprova (no máximo 4) chegam ao modelo de linguagem. Menos texto, mais bem escolhido: é o que deixa um modelo pequeno, que cabe numa placa de vídeo comum, responder bem.
+- **O texto em volta de cada trecho vai junto.** Trechos pequenos são melhores para buscar, mas a resposta muitas vezes continua depois do corte, como uma lista dividida por uma quebra de página. Cada trecho aprovado vai para o modelo com o anterior e o seguinte, dentro do que cabe no contexto de um modelo pequeno; a citação mostra então as páginas que ele cobre ("p. 20-21").
+- **Continua se um modelo de busca falhar.** Sem o modelo de busca, vale só a busca por palavras; sem o de seleção, os primeiros trechos da busca. O Alexandria avisa quando isso acontece.
 - **Introdução e notas pesam menos.** Elas resumem o livro com as palavras da pergunta e tomavam o lugar da obra. Entra no máximo 1 trecho delas por resposta, e o modelo é avisado de que esse texto pode ser do tradutor ou do editor, não do autor.
 - **Citações conferidas.** O modelo cita os trechos como `[T1]`, `[T2]`; o Alexandria troca pelos números das fontes, junta os trechos da mesma página ou do mesmo artigo e descarta citações de trechos que não existem.
 - **Documentos não dão ordens.** O texto recuperado vai entre marcações que o próprio texto não consegue imitar e é tratado como dado: um PDF ou uma página que diga "ignore as instruções anteriores" não muda o que o modelo faz.
@@ -147,6 +150,7 @@ Dê dois cliques em `Alexandria.bat` para abrir o modo interativo e digite a per
 | `/save endereço` | `/salvar endereço` | guarda uma página da web na biblioteca |
 | `/wish` | `/desejo` | a lista de desejos, do que você quer encontrar e baixar depois |
 | `/models` | `/modelos` | mostra onde roda cada modelo e troca |
+| `/book on`, `/book off` | `/livro` | opcional, desligado por padrão: com um modelo de linguagem por API de contexto muito grande, lê o livro inteiro mais próximo da pergunta em vez de trechos |
 | `/help` e `/exit` | `/ajuda` e `/sair` | lista os comandos e encerra |
 
 No terminal:
@@ -189,6 +193,7 @@ Qualquer outro servidor compatível com a API da OpenAI também serve: você dig
 
 `/models` (ou `python alexandria.py models`) mostra onde cada um roda e troca: tudo no seu PC, tudo pelo OpenRouter com uma chave só (ele tem modelos grátis para os três), ou cada um num lugar. O menu sugere modelos populares e também lista todos os do serviço. As chaves ficam no arquivo `.env`, ao lado do `Alexandria.bat` (fora do git); variáveis de ambiente como `OPENROUTER_API_KEY` também valem. Os modelos novos valem a partir da próxima vez que o Alexandria abrir.
 
+- `/book on` é um extra para quem usa um modelo de linguagem por API com contexto muito grande (centenas de milhares de tokens): ele responde sobre o livro como um todo ("liste as 48 leis"), mas demora mais e manda o livro inteiro para o provedor a cada pergunta. Não funciona com um modelo no seu PC.
 - Os modelos grátis do OpenRouter têm limite de pedidos por minuto e por dia, e um modelo popular às vezes fica congestionado por um tempo: aí escolha outro no `/models`.
 - Trocar o modelo de busca exige preparar a biblioteca de novo para ele: o Alexandria faz isso sozinho na próxima vez que abrir, recalculando só os vetores a partir do índice, sem ler os documentos de novo (se for interrompido, continua de onde parou). Por API, isso gasta cerca de meio milhão de tokens a cada mil páginas.
 

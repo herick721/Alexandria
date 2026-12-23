@@ -45,6 +45,9 @@ Alexandria has two sides that share the same collection: an **assistant** that s
 ## 3. A better assistant
 
 - [x] Reranker (Qwen3-Reranker-0.6B): reorders 8 candidates and sends the best 4 to the model
+- [x] The text around each chosen chunk (the one before and the one after) goes to the model with it, within what fits in the local model's 8192 tokens: the search keeps small chunks and an answer cut by a page break arrives whole
+- [x] When the embedding or the reranking model fails, the search goes on without it (by the words, or with the first chunks) instead of stopping
+- [x] Whole book as an option (`/book`), off by default: only for a language model by API with a very large context
 - [ ] Optional chat mode (`/chat` in `start`): follow-up questions like "e sobre os ministros?" are rewritten as full questions before the search; the default mode stays one question at a time
 - [ ] Chapter and book summaries, generated while the PC is idle, for questions about a whole book
 - [ ] Cross-language search: keywords translated to search English ZIMs
