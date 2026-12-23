@@ -85,9 +85,10 @@ flowchart TD
     D4 --> G{"Anything close<br/>enough?"}
     Z2 --> G
     G -- yes --> R["Reranker<br/>scores each chunk<br/>and approves up to 4"]
+    R --> V["Text around them<br/>the chunk before<br/>and the one after"]
     G -- no --> N(["Not found<br/>in your library."])
     R -- none approved --> N
-    R --> L["Language model<br/>answers only from them<br/>and cites every sentence"]
+    V --> L["Language model<br/>answers only from them<br/>and cites every sentence"]
     L -. the chunks don't answer it .-> N
     L --> C["Check<br/>drops invented<br/>citations"]
     C --> A(["Answer + Sources<br/>book, chapter, page"])
@@ -101,6 +102,8 @@ What each step is for:
 - **Two searches together.** Searching by words finds the exact term (a proper name, "lei 15"); searching by meaning finds the chunk that deals with the subject in other words. The lists are combined by position (Reciprocal Rank Fusion), so a chunk ranked well in both rises. Questions like "lei 15" or "capítulo IV" also get exact-phrase matching, which puts the chunk first only in the book the question is about.
 - **Only what's relevant gets in.** Your documents and the ZIMs only take part if they have something close enough to the question; when both do, each brings 4 of the 8 candidates. When nothing gets through, the answer is "not found", without even calling the language model.
 - **A judge before the model.** The reranker reads the question and each candidate together, which is more accurate than comparing vectors, and only the ones it approves (at most 4) reach the language model. Less text, better chosen: that is what lets a small model, one that fits on an ordinary GPU, answer well.
+- **The text around each chunk comes along.** Small chunks are better to search, but the answer often goes on past the cut, for example a list split by a page break. Each approved chunk goes to the model with the one before and the one after it, within what fits in a small model's context; the citation then shows the pages it covers ("p. 20-21").
+- **It goes on if a search model fails.** Without the embedding model the search uses only the words; without the reranker, the first chunks of the search. Alexandria says so when it happens.
 - **Introductions and notes weigh less.** They summarize the book in the words of the question and used to crowd out the work itself. At most 1 of their chunks goes into an answer, and the model is told that this text may be by a translator or editor, not the author.
 - **Checked citations.** The model cites chunks as `[T1]`, `[T2]`; Alexandria replaces them with the source numbers, merges chunks from the same page or article and drops citations of chunks that don't exist.
 - **Documents can't give orders.** Retrieved text goes inside tags the text itself can't forge and is treated as data: a PDF or web page that says "ignore the previous instructions" doesn't change what the model does.
@@ -147,6 +150,7 @@ Double-click `Alexandria.bat` to open the interactive mode and type your questio
 | `/save address` | `/salvar endereço` | saves a web page in the library |
 | `/wish` | `/desejo` | the wish list, of what you want to find and download later |
 | `/models` | `/modelos` | shows where each model runs and changes it |
+| `/book on`, `/book off` | `/livro` | optional, off by default: with a language model by API that has a very large context, reads the whole book closest to the question instead of passages |
 | `/help` and `/exit` | `/ajuda` and `/sair` | lists the commands and quits |
 
 From a terminal:
@@ -189,6 +193,7 @@ Any other server that speaks the OpenAI API works too: you type the address, the
 
 `/models` (or `python alexandria.py models`) shows where each one runs and changes it: everything on your PC, everything at OpenRouter with a single key (it has free models for all three), or each one somewhere. The menu suggests popular models and also lists every model of the service. The keys are kept in the `.env` file next to `Alexandria.bat` (outside git); environment variables like `OPENROUTER_API_KEY` also work. The new models apply the next time Alexandria opens.
 
+- `/book on` is an extra for those using a language model by API with a very large context (hundreds of thousands of tokens): it can answer about a book as a whole ("list the 48 laws"), but takes longer and sends the whole book to the provider with every question. It doesn't work with a model on your PC.
 - OpenRouter's free models have a limit of requests per minute and per day, and a popular one is sometimes congested for a while: then pick another one in `/models`.
 - Changing the embedding model means preparing the library again for it: Alexandria does it by itself the next time it opens, recomputing only the vectors from the index, without reading the documents again (an interrupted run resumes where it stopped). By API, that takes about half a million tokens per thousand pages.
 

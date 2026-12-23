@@ -254,12 +254,14 @@ def download(item, dest):
         with open(partial, "rb") as f:
             while block := f.read(1 << 22):
                 digest.update(block)
-    with open_url(item["url"], done) as resp:
-        if done and resp.status != 206:  # the server did not resume: start over
+    # Interrupted after the last byte: asking for more would be refused (error 416), so it only checks and renames.
+    complete = done == item["size"]
+    with contextlib.nullcontext() if complete else open_url(item["url"], done) as resp:
+        if done and not complete and resp.status != 206:  # the server did not resume: start over
             done, digest = 0, hashlib.sha256()
         with open(partial, "ab" if done else "wb") as f:
             last = -1
-            while block := resp.read(1 << 20):
+            while not complete and (block := resp.read(1 << 20)):
                 f.write(block)
                 digest.update(block)
                 done += len(block)
