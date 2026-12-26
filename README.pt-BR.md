@@ -142,12 +142,14 @@ Dê dois cliques em `Alexandria.bat` para abrir o modo interativo e digite a per
 | Comando | Em português | O que faz |
 |---|---|---|
 | `/source N` | `/trecho N` | mostra o texto exato da fonte N da última resposta |
+| `/chat` | `/conversa` | começa uma conversa, em que uma pergunta pode continuar a anterior; `/chat new` começa outra e `/chat off` sai |
 | `/search texto` | `/busca texto` | lista os trechos mais próximos, sem o modelo de linguagem |
 | `/zim termo` | | busca artigos nos ZIMs |
 | `/library` | `/biblioteca` | numera seus documentos e ZIMs e mostra quais estão ligados |
 | `/off 2` e `/on 2` | `/desligar 2` e `/ligar 2` | tira o item 2 das respostas e traz de volta; também valem um intervalo como `1-3`, uma pasta ou parte do nome, e `/on all` liga tudo. A escolha fica salva para a próxima vez |
 | `/download` | `/baixar` | baixa acervos offline (ZIMs) |
-| `/save endereço` | `/salvar endereço` | guarda uma página da web na biblioteca |
+| `/import` | `/importar` | inclui os documentos que você acabou de pôr na `biblioteca`, sem reabrir o Alexandria |
+| `/save endereço` | `/salvar endereço` | guarda uma página da web na biblioteca, pronta para perguntas |
 | `/wish` | `/desejo` | a lista de desejos, do que você quer encontrar e baixar depois |
 | `/models` | `/modelos` | mostra onde roda cada modelo e troca |
 | `/book on`, `/book off` | `/livro` | opcional, desligado por padrão: com um modelo de linguagem por API de contexto muito grande, lê o livro inteiro mais próximo da pergunta em vez de trechos |
@@ -170,9 +172,11 @@ python alexandria.py models               # mostra onde roda cada modelo e troca
 
 `python alexandria.py -h` lista os comandos, e `python alexandria.py ask -h` explica as opções de um deles. Os nomes em português também funcionam: `iniciar`, `importar`, `perguntar`, `buscar`, `baixar`, `salvar`, `desejo`, `modelos`, `avaliar` e `medir`, além de `--limite`, `--completo` e as outras opções antigas.
 
+**Conversa.** Normalmente cada pergunta vale sozinha. Com `/chat`, uma pergunta pode continuar a anterior: depois de "O que Maquiavel diz sobre a crueldade?", "e sobre os ministros?" vira "O que Maquiavel diz sobre os ministros?" antes da busca. O Alexandria mostra como entendeu a pergunta, e a resposta continua vindo só da sua biblioteca, com as fontes. Essa reescrita é mais um pedido curto ao modelo de linguagem.
+
 **Acervos offline (ZIM).** Os ZIMs ficam em `recursos/`, e a busca consulta todos os ligados ao mesmo tempo. `/download` mostra os mais populares em português, busca qualquer outro no catálogo do Kiwix ou usa um `.zim` que você mesmo baixou; o ZIM novo entra na busca na hora, e um download interrompido continua de onde parou. Quando sai uma versão nova de um ZIM que você tem, o menu avisa ("há versão mais nova"): a nova entra no lugar da antiga, ligada ou desligada como ela, e o Alexandria oferece apagar a antiga.
 
-**Páginas da web.** `/save endereço` guarda uma página na pasta `biblioteca/web` só com o texto (títulos, parágrafos, listas, tabelas e código), num HTML limpo que também abre no navegador; as respostas a citam pelo título, e pelo autor quando a página informa. Um link para um PDF, EPUB ou DOCX guarda o próprio documento, e salvar o mesmo endereço de novo atualiza o arquivo. A página entra na busca na próxima vez que o Alexandria abrir.
+**Páginas da web.** `/save endereço` guarda uma página na pasta `biblioteca/web` só com o texto (títulos, parágrafos, listas, tabelas e código), num HTML limpo que também abre no navegador; as respostas a citam pelo título, e pelo autor quando a página informa. Um link para um PDF, EPUB ou DOCX guarda o próprio documento, e salvar o mesmo endereço de novo atualiza o arquivo. No modo interativo, a página entra na busca na hora.
 
 **Lista de desejos.** `/wish` guarda o que você quer encontrar e baixar depois. Logo depois de um "não achei", `/wish` sozinho anota a pergunta; `/wish O Capital, de Karl Marx` anota qualquer coisa, e `/wish remove 2` risca o item 2. A lista aparece no `/download` e fica em `dados/desejos.txt`.
 
@@ -182,8 +186,8 @@ O Alexandria usa três modelos de IA, os laranja dos diagramas acima, e cada um 
 
 | Modelo | O que faz | No seu PC (padrão) | Por API |
 |---|---|---|---|
-| Linguagem | escreve a resposta | Qwen3.5-4B, ou outro escolhido conforme a sua placa de vídeo | OpenRouter, OpenAI, Gemini, Anthropic (Claude), Groq, DeepSeek, Mistral, Ollama, LM Studio |
-| Busca (embeddings) | acha os trechos parecidos com a pergunta | Qwen3-Embedding-0.6B | OpenRouter, OpenAI, Gemini, Mistral, Jina, Ollama, LM Studio |
+| Linguagem | escreve a resposta | Qwen3.5-4B, ou outro escolhido conforme a sua placa de vídeo | OpenRouter, NVIDIA NIM, OpenAI, Gemini, Anthropic (Claude), Groq, DeepSeek, Mistral, Ollama, LM Studio |
+| Busca (embeddings) | acha os trechos parecidos com a pergunta | Qwen3-Embedding-0.6B | OpenRouter, NVIDIA NIM, OpenAI, Gemini, Mistral, Jina, Ollama, LM Studio |
 | Seleção de trechos (reranker) | escolhe os trechos que respondem à pergunta | Qwen3-Reranker-0.6B | OpenRouter, Jina, Cohere |
 
 Qualquer outro servidor compatível com a API da OpenAI também serve: você digita o endereço, a chave e o nome do modelo.
@@ -194,22 +198,24 @@ Qualquer outro servidor compatível com a API da OpenAI também serve: você dig
 `/models` (ou `python alexandria.py models`) mostra onde cada um roda e troca: tudo no seu PC, tudo pelo OpenRouter com uma chave só (ele tem modelos grátis para os três), ou cada um num lugar. O menu sugere modelos populares e também lista todos os do serviço. As chaves ficam no arquivo `.env`, ao lado do `Alexandria.bat` (fora do git); variáveis de ambiente como `OPENROUTER_API_KEY` também valem. Os modelos novos valem a partir da próxima vez que o Alexandria abrir.
 
 - `/book on` é um extra para quem usa um modelo de linguagem por API com contexto muito grande (centenas de milhares de tokens): ele responde sobre o livro como um todo ("liste as 48 leis"), mas demora mais e manda o livro inteiro para o provedor a cada pergunta. Não funciona com um modelo no seu PC.
-- Os modelos grátis do OpenRouter têm limite de pedidos por minuto e por dia, e um modelo popular às vezes fica congestionado por um tempo: aí escolha outro no `/models`.
+- Os modelos grátis do OpenRouter têm limite de pedidos por minuto e por dia, e um modelo popular às vezes fica congestionado por um tempo: aí escolha outro no `/models`. Ao trocar de modelos, o menu testa os que rodam por API e avisa quais não estão respondendo.
+- Se o modelo de busca por API estiver fora do ar, os documentos entram mesmo assim e são achados pelas palavras; o Alexandria faz sozinho os vetores que faltam na próxima vez que abrir.
 - Trocar o modelo de busca exige preparar a biblioteca de novo para ele: o Alexandria faz isso sozinho na próxima vez que abrir, recalculando só os vetores a partir do índice, sem ler os documentos de novo (se for interrompido, continua de onde parou). Por API, isso gasta cerca de meio milhão de tokens a cada mil páginas.
 
 ## Para usuários avançados
 
 - `dados/config.json` guarda as escolhas do instalador: `modelo` (um `.gguf` em `recursos/`) e `gpu`; `desligados` lista os documentos e os ZIMs (pelo nome do arquivo) desligados com `/off`. A chave `zim` das versões anteriores, que escolhia um ZIM só, é convertida sozinha: os outros ZIMs de `recursos/` começam desligados. Um ajuste ali é manual: `contexto_busca` (padrão 4096) é o contexto dos servidores de embeddings e de reranking. Cada 4096 a mais custa cerca de 1 GB de memória de vídeo para os dois juntos. Diminua se o modelo de linguagem não couber na memória de vídeo; abaixo de 4096, os trechos mais longos podem não caber e a busca pode falhar.
-- `dados/config.json` também guarda, em `modelos`, onde cada modelo roda: `linguagem`, `busca` e `selecao`, cada um com `provedor` (`local`, um serviço como `openrouter`, ou `personalizado` com a sua `url`) e `modelo`. Os limiares da busca foram medidos com os modelos locais e com os grátis do OpenRouter que o menu sugere; outro modelo por API pode trazer os seus, e `limiar` (a similaridade mínima do modelo de busca nos documentos, ou a nota mínima do reranker), `limiar_zim` e `dimensoes` (quantos números de cada vetor o índice guarda: 512 nos modelos treinados para isso, 0 para todos) mudam isso. `eval --verbose` mostra as similaridades e as notas para escolher.
+- `dados/config.json` também guarda, em `modelos`, onde cada modelo roda: `linguagem`, `busca` e `selecao`, cada um com `provedor` (`local`, um serviço como `openrouter`, ou `personalizado` com a sua `url`) e `modelo`. Os limiares da busca foram medidos com os modelos locais, com os grátis do OpenRouter que o menu sugere e com os primeiros da Jina; outro modelo por API pode trazer os seus, e `limiar` (a similaridade mínima do modelo de busca nos documentos, ou a nota mínima do reranker), `limiar_zim` e `dimensoes` (quantos números de cada vetor o índice guarda: 512 nos modelos treinados para isso, 0 para todos) mudam isso. `eval --verbose` mostra as similaridades e as notas para escolher.
 - `search` mostra os trechos encontrados e a similaridade de cada um, sem o modelo de linguagem; `ask --verbose` também mostra as similaridades, os trechos e a resposta bruta.
 - `import --rebuild` lê todos os documentos de novo, do zero.
-- `logs/` guarda o registro de cada servidor e o `respostas.log`, com cada resposta do modelo (pergunta, trechos enviados e texto bruto), para investigar respostas estranhas.
+- `logs/` guarda o registro de cada servidor, o `respostas.log`, com cada resposta do modelo (pergunta, trechos enviados e texto bruto), para investigar respostas estranhas, e o `erros.log`, com os detalhes de erros inesperados.
 - Quem usava uma versão anterior não precisa fazer nada: os documentos de `recursos/pdfs` vão sozinhos para a pasta `biblioteca`.
 
 ## Para desenvolvedores
 
 ```
 python alexandria.py eval                 # mede a busca com avaliacao.json (--full gera as respostas, --verbose mostra as notas)
+python testes.py                          # confere em segundos se o programa funciona, com modelos de mentira: sem internet nem chave
 python alexandria.py bench                # mede tokens/s (--ngl 0 usa só a CPU)
 ```
 

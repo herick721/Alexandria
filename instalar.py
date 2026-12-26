@@ -15,6 +15,8 @@ import re
 import shutil
 import subprocess
 import sys
+import textwrap
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -128,6 +130,14 @@ PROVIDERS = {
         "selecao": [suggestion("nvidia/nemotron-3.5-rerank-8b:free", "grátis", min_score=0.085),
                     suggestion("cohere/rerank-5-fast", "US$ 0,02 por milhão de tokens"),
                     suggestion("qwen/qwen3-reranker-0.6b", "o mesmo modelo que roda no PC")]},
+    "nvidia": {
+        "name": "NVIDIA NIM", "url": "https://integrate.api.nvidia.com/v1", "key": "NVIDIA_API_KEY",
+        "site": "https://build.nvidia.com/settings/api-keys",
+        "description": "modelos abertos direto da NVIDIA, grátis para testar",
+        "linguagem": [suggestion("nvidia/nemotron-3.5-super-vl-120b-a12b", "o mesmo do OpenRouter grátis"),
+                      suggestion("nvidia/nemotron-3.5-lightning-30b-a3b", "menor")],
+        "busca": [suggestion("nvidia/nemotron-3.5-embed-1b", "o mesmo do OpenRouter grátis", min_cos=0.35,
+                             min_cos_zim=0.50)]},
     "openai": {
         "name": "OpenAI", "url": "https://api.openai.com/v1", "key": "OPENAI_API_KEY",
         "site": "https://platform.openai.com/api-keys", "description": "os modelos do ChatGPT; pago por uso",
@@ -161,9 +171,16 @@ PROVIDERS = {
         "name": "Jina AI", "url": "https://api.jina.ai/v1", "key": "JINA_API_KEY",
         "site": "https://jina.ai/api-dashboard",
         "description": "especialista em busca; dá uma chave de teste grátis",
-        "busca": [suggestion("jina-embeddings-v3", "", query={"extra": {"task": "retrieval.query"}},
+        # Thresholds measured with eval --verbose (2026-12): the expected chunks scored 0.52-0.80 in the documents
+        # (an exact phrase, 0.36) and 0.71-0.75 in the ZIM; questions about something else, at most 0.33 and 0.47.
+        # The reranker gave the best chunk of open questions ("O que Maquiavel diz sobre os ministros?") as little as
+        # 0.15, so the few unanswerable ones that score 0.10-0.16 are left for the language model to refuse.
+        "busca": [suggestion("jina-embeddings-v5.1-omni-nano", "pequeno e novo", min_cos=0.42, min_cos_zim=0.60,
+                             query={"extra": {"task": "retrieval.query"}},
+                             passage={"extra": {"task": "retrieval.passage"}}),
+                  suggestion("jina-embeddings-v3", "", query={"extra": {"task": "retrieval.query"}},
                              passage={"extra": {"task": "retrieval.passage"}})],
-        "selecao": [suggestion("jina-reranker-v3", ""), suggestion("jina-reranker-v2-base-multilingual", "")]},
+        "selecao": [suggestion("jina-reranker-v3", "", min_score=0.1), suggestion("jina-reranker-v2-base-multilingual", "")]},
     "cohere": {
         "name": "Cohere", "url": "https://api.cohere.com/v2", "key": "COHERE_API_KEY",
         "site": "https://dashboard.cohere.com/api-keys",
@@ -239,6 +256,20 @@ def confirm(text, default=True):
     return answer.startswith("s")
 
 
+def say(text):
+    """Prints a line wrapped between words, the continuation under the text that follows the option's number."""
+    width = shutil.get_terminal_size().columns - 1
+    indent = re.match(r"\s*(\S{1,2}\s{1,2})?", text).end() if text.startswith(" ") else 0
+    print(textwrap.fill(text, max(width, 40), subsequent_indent=" " * indent, break_on_hyphens=False,
+                        break_long_words=False))
+
+
+def section(title):
+    """The title of a step, with a line across the screen."""
+    width = min(shutil.get_terminal_size().columns, 100)
+    print(f"\n── {title} {'─' * max(width - len(title) - 5, 3)}")
+
+
 def open_url(url, start=0):
     headers = dict(HEADERS, **({"Range": f"bytes={start}-"} if start else {}))
     return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60)
@@ -260,14 +291,19 @@ def download(item, dest):
         if done and not complete and resp.status != 206:  # the server did not resume: start over
             done, digest = 0, hashlib.sha256()
         with open(partial, "ab" if done else "wb") as f:
-            last = -1
+            last, start, t0 = -1, done, time.time()
             while not complete and (block := resp.read(1 << 20)):
                 f.write(block)
                 digest.update(block)
                 done += len(block)
                 pct = done * 100 // item["size"]
                 if pct != last:
-                    print(f"\r  {item['file']}: {pct}% de {readable(item['size'])}", end="", flush=True)
+                    speed = (done - start) / max(time.time() - t0, 0.1)
+                    left = (item["size"] - done) / speed
+                    left = f"{left / 60:.0f} min" if left >= 60 else f"{left:.0f} s"
+                    text = (f"  {'█' * (pct // 5)}{'░' * (20 - pct // 5)} {pct:>3}% de {readable(item['size'])} · "
+                            f"{readable(speed)}/s · falta {left}")
+                    print(f"\r{text:<78}", end="", flush=True)
                     last = pct
     print()
     if digest.hexdigest() != item["sha256"]:
@@ -404,7 +440,7 @@ def choose_model(gpu, current, requested):
                 ("pode não caber na placa de vídeo",
                  m.get("own") and gpu and m["size"] > gpu[1] * 2**20 - VRAM_RESERVE)) if on]
             description = "baixado por você, não testado" if m.get("own") else m["description"]
-            print(f"  {key:>2}  {m['name']} ({readable(m['size'])}): {description}"
+            say(f"  {key:>2}  {m['name']} ({readable(m['size'])}): {description}"
                   + (f" [{', '.join(tags)}]" if tags else ""))
         print("   o  Usar um modelo seu: um arquivo .gguf que você mesmo baixou")
         choice = ask(f"Escolha [{default}]: ", default)
@@ -529,6 +565,39 @@ def check_key(setup, key):
     return ""
 
 
+def model_problem(setup):
+    """Asks a model by API for something tiny, to know before using it whether it answers. Returns what is wrong, or
+    ''."""
+    path, payload = {
+        "linguagem": ("chat/completions", {"messages": [{"role": "user", "content": "Oi"}], "max_tokens": 50}),
+        "busca": ("embeddings", {"input": ["Oi"]}),
+        "selecao": ("rerank", {"query": "Oi", "documents": ["Oi"], "top_n": 1})}[setup["role"]]
+    request = urllib.request.Request(f"{setup['url']}/{path}", json.dumps({"model": setup["model"], **payload}).encode(),
+                                     {"Content-Type": "application/json", **api_headers(setup)})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as resp:
+            error = json.load(resp).get("error")
+        return "respondeu com um erro" if error else ""
+    except urllib.error.HTTPError as error:
+        return "congestionado ou no limite de uso" if error.code == 429 else f"erro {error.code}"
+    except (OSError, ValueError, AttributeError) as error:
+        return f"sem resposta: {getattr(error, 'reason', error)}"
+
+
+def check_models(models):
+    """After the choice: tells which models by API are not answering now and what Alexandria does without them."""
+    without = {"linguagem": "sem ele não há respostas", "busca": "até ele voltar, a busca vai só pelas palavras",
+               "selecao": "até ele voltar, valem os primeiros trechos da busca"}
+    setups = [setup for role in ROLES if not (setup := role_setup({"modelos": models}, role))["local"]]
+    if setups:
+        print("Testando os modelos por API…", flush=True)
+    for setup in setups:
+        problem = model_problem(setup)
+        say(f"  {'!' if problem else '✓'} {ROLES[setup['role']]}: {setup['model']}"
+              + (f" não está funcionando agora ({problem}); {without[setup['role']]}. Espere ou escolha outro com "
+                 "/models." if problem else ""))
+
+
 def ask_key(setup):
     """Makes sure a model by API has its key: the one already saved (in .env or the environment), or a new one,
     checked with the provider and saved in .env. Returns False when there is none."""
@@ -570,7 +639,7 @@ def browse_models(setup, role):
     while True:
         results = {str(n): m for n, m in enumerate(shown[:30], 1)}
         for key, (name, note) in results.items():
-            print(f"  {key:>2}  {name}" + (f" ({note})" if note else ""))
+            say(f"  {key:>2}  {name}" + (f" ({note})" if note else ""))
         if len(shown) > 30:
             print(f"      … e mais {len(shown) - 30}")
         choice = ask("Escolha um número, ou digite parte do nome para filtrar (Enter volta): ", "")
@@ -593,7 +662,7 @@ def choose_api_model(setup, role, current=None):
     default = "m" if keep else next((k for k, m in options.items() if m["model"] == current), "1" if options else "l")
     while True:
         for key, m in options.items():
-            print(f"  {key:>2}  {m['model']}" + (f" ({m['note']})" if m["note"] else "")
+            say(f"  {key:>2}  {m['model']}" + (f" ({m['note']})" if m["note"] else "")
                   + " [em uso]" * (m["model"] == current))
         if keep:
             print(f"   m  Manter {current} [em uso]")
@@ -660,8 +729,8 @@ def choose_role(role, config, gpu, requested):
                    else "1")
     while True:
         for key, p in options.items():
-            print(f"  {key:>2}  {provider_line(p, role)}" + " [em uso]" * (p == current["provider"]))
-        print("   o  Outro servidor compatível com a API da OpenAI: você digita o endereço, a chave e o modelo"
+            say(f"  {key:>2}  {provider_line(p, role)}" + " [em uso]" * (p == current["provider"]))
+        say("   o  Outro servidor compatível com a API da OpenAI: você digita o endereço, a chave e o modelo"
               + " [em uso]" * (current["provider"] == CUSTOM))
         choice = ask(f"Escolha [{default}]: ", default)
         picked = None
@@ -716,7 +785,7 @@ def choose_models(config, gpu, requested=None):
         print(f"Agora:\n{models_summary(config)}")
     print("O Alexandria usa três modelos de IA:")
     for role, name in ROLES.items():
-        print(f"  - o {name}, que {ROLE_TASKS[role]}")
+        say(f"  - o {name}, que {ROLE_TASKS[role]}")
     print("Cada um pode rodar no seu PC, grátis e sem internet, ou por API, num serviço na internet: não precisa de\n"
           "placa de vídeo e costuma ser mais rápido, mas precisa de internet e de uma chave do serviço, e os modelos\n"
           "pagos cobram pelo uso. Por API, a pergunta e os trechos dos seus documentos usados na resposta vão para o\n"
@@ -728,11 +797,12 @@ def choose_models(config, gpu, requested=None):
                     "servidor..."}
     if by_api:
         options["m"] = "Manter como está"
-    default = "m" if by_api else "1"
+    # Without a GPU the API is the comfortable choice; with nobody to type a key (--sim), this PC.
+    default = "m" if by_api else "1" if gpu or not interactive() else "2"
     before = {role: role_setup(config, role) for role in ROLES}
     while True:
         for key, text in options.items():
-            print(f"  {key:>2}  {text}")
+            say(f"  {key:>2}  {text}")
         choice = ask(f"Escolha [{default}]: ", default)
         model = None
         if choice == "m" and by_api:
@@ -768,6 +838,7 @@ def choose_models(config, gpu, requested=None):
                 model = model or local
             break
         print("Responda 1, 2, 3 ou m." if by_api else "Responda 1, 2 ou 3.")
+    check_models(models)
     after = role_setup({"modelos": models}, "busca")
     if (after["local"], after.get("model")) != (before["busca"]["local"], before["busca"].get("model")) \
             and (DATA / "indice.sqlite").exists():
@@ -922,7 +993,7 @@ def search_zims(portuguese):
             continue
         results = {str(n): z for n, z in enumerate(found[:15], 1)}
         for key, z in results.items():
-            print(f"  {key:>2}  {zim_label(z)} ({readable(z['size'])})")
+            say(f"  {key:>2}  {zim_label(z)} ({readable(z['size'])})")
         if (choice := ask("Escolha um número (Enter busca de novo): ", "")) in results:
             return results[choice]
     return None
@@ -989,7 +1060,7 @@ def choose_zim(program=False):
                 ("já baixado", local),
                 ("há versão mais nova", local and z and zim_date(z["file"]) > zim_date(local))) if on]
             size = z["size"] if z else (RESOURCES / local).stat().st_size
-            print(f"  {key:>2}  {o['description']} ({readable(size)})" + (f" [{', '.join(tags)}]" if tags else ""))
+            say(f"  {key:>2}  {o['description']} ({readable(size)})" + (f" [{', '.join(tags)}]" if tags else ""))
         if portuguese is not None:
             print("   b  Buscar outro no catálogo do Kiwix")
         print("   o  Usar um ZIM seu: um .zim que você mesmo baixou")
@@ -1057,24 +1128,25 @@ def main():
     if adopt_zim_choice(config):  # before any download, so a new ZIM is not taken for an old one
         save_config(config)
 
-    print("== Pacotes Python")
+    print("Instalador do Alexandria")
+    section("1 de 5 · Pacotes Python")
     install_packages()
-    print("\n== Programas")
+    section("2 de 5 · Programas")
     for p in PROGRAMS:
         install_program(p)
     install_file(OCR, BIN / "tessdata")
     print(f"{OCR['name']}: ok")
 
-    print("\n== Modelos")
+    section("3 de 5 · Modelos de IA")
     gpu = detect_gpu()
     models, model = choose_models(config, gpu, args.modelo)
-    print("\n== Acervo offline (ZIM)")
+    section("4 de 5 · Acervo offline (ZIM)")
     print("Um ZIM é a cópia offline de um site, como a Wikipédia. O Alexandria pesquisa nos ZIMs junto com os seus\n"
           "documentos. " + ("Os que você já tem continuam; escolha outro se quiser." if downloaded_zims() else
                             "Escolha um para começar.") + " Depois, dentro do Alexandria, /download baixa outros.")
     new_zim = choose_zim()
 
-    print("\n== Downloads")
+    section("5 de 5 · Downloads")
     pending = [m for m in (*local_downloads(models, model), new_zim)
                if m and not ((RESOURCES / m["file"]).exists() and (RESOURCES / m["file"]).stat().st_size == m["size"])]
     total = sum(m["size"] for m in pending)
@@ -1097,7 +1169,8 @@ def main():
     save_config(config)
     (ROOT / "biblioteca").mkdir(exist_ok=True)
     zims = list(downloaded_zims().values())
-    print(f"\nPronto. Modelos:\n{models_summary(config)}\nAcervos offline (ZIM): {', '.join(zims) or 'nenhum'}.")
+    section("Pronto")
+    print(f"Modelos:\n{models_summary(config)}\nAcervos offline (ZIM): {', '.join(zims) or 'nenhum'}.")
     print("Para abrir o Alexandria, dê dois cliques em Alexandria.bat (ou rode: python alexandria.py).\n"
           "Coloque seus documentos (PDF, EPUB, DOCX, TXT, Markdown, HTML) na pasta biblioteca, ou arraste-os para o\n"
           "Alexandria.bat: os novos entram na busca sozinhos quando o Alexandria abre.")
