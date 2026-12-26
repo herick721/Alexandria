@@ -142,12 +142,14 @@ Double-click `Alexandria.bat` to open the interactive mode and type your questio
 | Command | In Portuguese | What it does |
 |---|---|---|
 | `/source N` | `/trecho N` | shows the exact text of source N of the last answer |
+| `/chat` | `/conversa` | starts a conversation, where a question may continue the last one; `/chat new` starts another and `/chat off` leaves |
 | `/search text` | `/busca texto` | lists the closest chunks, without the language model |
 | `/zim term` | | searches articles in the ZIMs |
 | `/library` | `/biblioteca` | numbers your documents and ZIMs and shows which ones are on |
 | `/off 2` and `/on 2` | `/desligar 2` and `/ligar 2` | leaves item 2 out of the answers and brings it back; a range like `1-3`, a folder or part of a name also work, and `/on all` turns everything on. The choice is remembered the next time |
 | `/download` | `/baixar` | downloads offline collections (ZIMs) |
-| `/save address` | `/salvar endereço` | saves a web page in the library |
+| `/import` | `/importar` | takes in the documents you just put in `biblioteca`, without reopening Alexandria |
+| `/save address` | `/salvar endereço` | saves a web page in the library, ready to be asked about |
 | `/wish` | `/desejo` | the wish list, of what you want to find and download later |
 | `/models` | `/modelos` | shows where each model runs and changes it |
 | `/book on`, `/book off` | `/livro` | optional, off by default: with a language model by API that has a very large context, reads the whole book closest to the question instead of passages |
@@ -170,9 +172,11 @@ python alexandria.py models               # shows where each model runs and chan
 
 `python alexandria.py -h` lists the commands, and `python alexandria.py ask -h` explains the options of one. The Portuguese names also work: `iniciar`, `importar`, `perguntar`, `buscar`, `baixar`, `salvar`, `desejo`, `modelos`, `avaliar` and `medir`, plus `--limite`, `--completo` and the other old options.
 
+**Conversation.** By default each question stands alone. With `/chat`, a question may continue the last one: after "O que Maquiavel diz sobre a crueldade?", "e sobre os ministros?" becomes "O que Maquiavel diz sobre os ministros?" before the search. Alexandria shows how it understood the question, and the answer still comes only from your library, with sources. The rewriting is one more short request to the language model.
+
 **Offline collections (ZIM).** ZIMs live in `recursos/`, and the search queries every ZIM that is on at the same time. `/download` lists the most popular ones in Portuguese, searches the Kiwix catalog for any other, or takes a `.zim` you downloaded yourself; the new ZIM joins the search right away, and an interrupted download resumes where it stopped. When a ZIM you have gets a new version, the menu says so ("há versão mais nova"): the new one takes the old one's place, on or off like it, and Alexandria offers to delete the old file.
 
-**Web pages.** `/save address` saves a page in the `biblioteca/web` folder with only its text (headings, paragraphs, lists, tables and code), as clean HTML that also opens in a browser; answers cite it by its title, and its author when the page gives one. A link to a PDF, EPUB or DOCX saves the document itself, and saving the same address again updates the file. The page joins the search the next time Alexandria opens.
+**Web pages.** `/save address` saves a page in the `biblioteca/web` folder with only its text (headings, paragraphs, lists, tables and code), as clean HTML that also opens in a browser; answers cite it by its title, and its author when the page gives one. A link to a PDF, EPUB or DOCX saves the document itself, and saving the same address again updates the file. In the interactive mode the page joins the search right away.
 
 **Wish list.** `/wish` keeps what you want to find and download later. Right after a "not found", `/wish` alone adds the question; `/wish O Capital, de Karl Marx` adds anything, and `/wish remove 2` crosses item 2 out. The list shows up in `/download` and lives in `dados/desejos.txt`.
 
@@ -182,8 +186,8 @@ Alexandria uses three AI models, the orange ones in the diagrams above, and each
 
 | Model | What it does | On your PC (default) | By API |
 |---|---|---|---|
-| Language model | writes the answer | Qwen3.5-4B, or another one chosen according to your GPU | OpenRouter, OpenAI, Gemini, Anthropic (Claude), Groq, DeepSeek, Mistral, Ollama, LM Studio |
-| Embedding model | finds the chunks closest to the question | Qwen3-Embedding-0.6B | OpenRouter, OpenAI, Gemini, Mistral, Jina, Ollama, LM Studio |
+| Language model | writes the answer | Qwen3.5-4B, or another one chosen according to your GPU | OpenRouter, NVIDIA NIM, OpenAI, Gemini, Anthropic (Claude), Groq, DeepSeek, Mistral, Ollama, LM Studio |
+| Embedding model | finds the chunks closest to the question | Qwen3-Embedding-0.6B | OpenRouter, NVIDIA NIM, OpenAI, Gemini, Mistral, Jina, Ollama, LM Studio |
 | Reranker | picks the chunks that answer the question | Qwen3-Reranker-0.6B | OpenRouter, Jina, Cohere |
 
 Any other server that speaks the OpenAI API works too: you type the address, the key and the model name.
@@ -194,22 +198,24 @@ Any other server that speaks the OpenAI API works too: you type the address, the
 `/models` (or `python alexandria.py models`) shows where each one runs and changes it: everything on your PC, everything at OpenRouter with a single key (it has free models for all three), or each one somewhere. The menu suggests popular models and also lists every model of the service. The keys are kept in the `.env` file next to `Alexandria.bat` (outside git); environment variables like `OPENROUTER_API_KEY` also work. The new models apply the next time Alexandria opens.
 
 - `/book on` is an extra for those using a language model by API with a very large context (hundreds of thousands of tokens): it can answer about a book as a whole ("list the 48 laws"), but takes longer and sends the whole book to the provider with every question. It doesn't work with a model on your PC.
-- OpenRouter's free models have a limit of requests per minute and per day, and a popular one is sometimes congested for a while: then pick another one in `/models`.
+- OpenRouter's free models have a limit of requests per minute and per day, and a popular one is sometimes congested for a while: then pick another one in `/models`. When you change models, the menu tests the ones by API and says which are not answering.
+- If the embedding model by API is down, documents still come in and are found by their words; Alexandria makes the missing vectors by itself the next time it opens.
 - Changing the embedding model means preparing the library again for it: Alexandria does it by itself the next time it opens, recomputing only the vectors from the index, without reading the documents again (an interrupted run resumes where it stopped). By API, that takes about half a million tokens per thousand pages.
 
 ## For advanced users
 
 - `dados/config.json` keeps the installer's choices: `modelo` (a `.gguf` in `recursos/`) and `gpu`; `desligados` lists the documents and ZIMs (by file name) turned off with `/off`. The `zim` key of earlier versions, which picked a single ZIM, is converted by itself: the other ZIMs in `recursos/` start turned off. One setting there is manual: `contexto_busca` (default 4096) is the context of the embedding and reranking servers. Each extra 4096 costs about 1 GB of video memory for the two together. Lower it if the language model doesn't fit in video memory; below 4096, the longest chunks may not fit and the search may fail.
-- `dados/config.json` also keeps, under `modelos`, where each model runs: `linguagem`, `busca` and `selecao`, each with `provedor` (`local`, a service such as `openrouter`, or `personalizado` with its `url`) and `modelo`. The search thresholds were measured with the local models and with the free OpenRouter models the menu suggests; another model by API may bring its own, and `limiar` (the embedding model's minimum similarity for the documents, or the reranker's minimum score), `limiar_zim` and `dimensoes` (numbers kept from each vector: 512 for models trained for it, 0 for all) change them. `eval --verbose` shows the similarities and scores to choose them.
+- `dados/config.json` also keeps, under `modelos`, where each model runs: `linguagem`, `busca` and `selecao`, each with `provedor` (`local`, a service such as `openrouter`, or `personalizado` with its `url`) and `modelo`. The search thresholds were measured with the local models, with the free OpenRouter models the menu suggests and with the first Jina ones; another model by API may bring its own, and `limiar` (the embedding model's minimum similarity for the documents, or the reranker's minimum score), `limiar_zim` and `dimensoes` (numbers kept from each vector: 512 for models trained for it, 0 for all) change them. `eval --verbose` shows the similarities and scores to choose them.
 - `search` shows the chunks found and their similarity, without the language model; `ask --verbose` also shows the similarities, the chunks and the raw answer.
 - `import --rebuild` reads every document again, from scratch.
-- `logs/` keeps each server's log and `respostas.log`, with every model answer (question, chunks sent and raw text), to investigate odd answers.
+- `logs/` keeps each server's log, `respostas.log`, with every model answer (question, chunks sent and raw text), to investigate odd answers, and `erros.log`, with the details of unexpected errors.
 - If you used an earlier version, there is nothing to do: the documents in `recursos/pdfs` move to the `biblioteca` folder by themselves.
 
 ## For developers
 
 ```
 python alexandria.py eval                 # measures retrieval with avaliacao.json (--full also generates answers, --verbose shows the scores)
+python testes.py                          # checks in seconds that the program works, with pretend models: no internet, no key
 python alexandria.py bench                # measures tokens/s (--ngl 0 uses only the CPU)
 ```
 

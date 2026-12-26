@@ -22,6 +22,7 @@ Alexandria has two sides that share the same collection: an **assistant** that s
 
 ## 1. Easy install
 
+- [ ] Test the whole install on a clean Windows PC, and `eval --full` with the local models after the latest changes
 - [x] `requirements.txt`
 - [x] `python instalar.py`: installs the packages and downloads, verifies and resumes llama.cpp, kiwix-tools, models, OCR data and the ZIM, skipping what is already there
 - [x] Choose the model in the installer, with a recommendation based on VRAM and the option of using your own `.gguf`
@@ -47,8 +48,9 @@ Alexandria has two sides that share the same collection: an **assistant** that s
 - [x] Reranker (Qwen3-Reranker-0.6B): reorders 8 candidates and sends the best 4 to the model
 - [x] The text around each chosen chunk (the one before and the one after) goes to the model with it, within what fits in the local model's 8192 tokens: the search keeps small chunks and an answer cut by a page break arrives whole
 - [x] When the embedding or the reranking model fails, the search goes on without it (by the words, or with the first chunks) instead of stopping
+- [x] When the embedding model by API is down, new documents come in anyway, found by their words; the missing vectors are made the next time Alexandria opens
 - [x] Whole book as an option (`/book`), off by default: only for a language model by API with a very large context
-- [ ] Optional chat mode (`/chat` in `start`): follow-up questions like "e sobre os ministros?" are rewritten as full questions before the search; the default mode stays one question at a time
+- [x] Optional chat mode (`/chat` in `start`): follow-up questions like "e sobre os ministros?" are rewritten as full questions before the search; the default mode stays one question at a time
 - [ ] Chapter and book summaries, generated while the PC is idle, for questions about a whole book
 - [ ] Cross-language search: keywords translated to search English ZIMs
 - [ ] Multi-step research mode for comparisons and broad questions (optional, slower)
@@ -61,11 +63,12 @@ Alexandria has two sides that share the same collection: an **assistant** that s
 - [x] Several ZIMs (Wikipedia, Wiktionary, DevDocs...) searched in parallel, each one turned on and off like the books
 - [x] Download and update ZIMs from the Kiwix catalog when online (`/download`): the popular ones in Portuguese, a catalog search or a `.zim` of one's own
 - [x] Save web pages into the library (`/save`), as clean HTML with only the text; a link to a PDF or EPUB saves the document
-- [ ] Import a saved page right away, without reopening Alexandria
+- [x] Import a saved page right away, without reopening Alexandria (`/save`, and `/import` for files put in the folder)
 - [x] Wish list (`/wish`): what the assistant couldn't find, or any book or ZIM, to download later
 
 ## 5. Interface
 
+- [x] Terminal: opening, help by group, command completion, progress bars, a status bar, errors that say what to do
 - [ ] Local web app served by Python itself and opened in the browser; usable from a phone on the home network
 - [ ] Split the core (index, search, answers) from the CLI, so both use the same code
 - [ ] One search box for the whole collection, with a reader for PDF, EPUB and ZIM articles
